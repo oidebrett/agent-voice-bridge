@@ -11,9 +11,13 @@ reach agents on several backends of the same box, e.g. `agentgateway,oce`):
 
 - agentgateway: inside the sandbox via `openshell sandbox exec`;
 - openclaw / hermes: on the host of a standalone box;
-- oce (OpenClaw Enterprise): inside the Agent's gateway pod via `kubectl exec`. Agents are listed
-  from the OCE API with a read-only service key; only embedded OpenClaw Agents that are deployed
-  and running are offered.
+- oce (OpenClaw Enterprise / Open Agents Enterprise): inside the Agent's gateway pod via
+  `kubectl exec`. Agents are listed from the OCE API with a read-only service key; deployed Agents
+  meant to be running, with a running gateway pod, are offered. The pod says which CLI to use
+  (OAE's `oae.dev/runtime` label, 2026-12-22 on the Oracle testbed):
+    - no label (OpenClaw, Claude Code, Codex, Embedded or Dedicated): `openclaw` in `gateway`;
+    - `hermes`: `hermes` in the `hermes` container;
+    - `claude-gateway` (a gateway for people's own Claude apps, no shell): never offered.
 """
 
 from __future__ import annotations
@@ -42,6 +46,10 @@ OCE_URL = os.environ.get("OCE_URL", "").rstrip("/")  # the OCE controller API (c
 OCE_SERVICE_KEY_FILE = os.environ.get("OCE_SERVICE_KEY_FILE", "/opt/agent-voice/oce-service-key.json")
 OCE_KUBECONFIG = os.environ.get("OCE_KUBECONFIG", "/opt/agent-voice/oce-kubeconfig")
 OCE_GATEWAY_CONTAINER = os.environ.get("OCE_GATEWAY_CONTAINER", "gateway")
+OAE_RUNTIME_LABEL = "oae.dev/runtime"
+OAE_RUNTIMES = {"hermes": ("hermes", "hermes")}   # runtime label -> (agent kind, container)
+OAE_NOT_CALLABLE = frozenset({"claude-gateway"})
+OCE_EXECUTION_MODES = frozenset({"embedded", "dedicated"})  # Dedicated (Codex) answers via its gateway
 
 
 @dataclass(frozen=True)
@@ -113,9 +121,41 @@ def _oce_get(path: str) -> dict:
         return json.load(resp)
 
 
+async def _oce_gateway_pods() -> dict[str, dict] | None:
+    """Running gateway pods by Agent ID: {"namespace", "name", "containers", "runtime"}. None if
+    the cluster can't be listed (then Agents are offered as OpenClaw, as before)."""
+    out = await _run(_kubectl("get", "pods", "-A", "-l", "openclaw.dev/workload-role=gateway",
+                              "--field-selector", "status.phase=Running", "-o", "json"))
+    try:
+        items = json.loads(out).get("items", [])
+    except ValueError:
+        return None
+    pods: dict[str, dict] = {}
+    for pod in items:
+        meta = pod.get("metadata", {})
+        agent_id = meta.get("labels", {}).get("openclaw.dev/agent")
+        if not agent_id or meta.get("deletionTimestamp"):
+            continue
+        pods[agent_id] = {"namespace": meta.get("namespace"), "name": meta.get("name"),
+                          "containers": [c.get("name") for c in pod.get("spec", {}).get("containers", [])],
+                          "runtime": meta.get("labels", {}).get(OAE_RUNTIME_LABEL, "")}
+    return pods
+
+
+def _oce_kind(pod: dict | None) -> tuple[str, str] | None:
+    """(agent kind, container) for a gateway pod, or None if it can't take a phone request."""
+    if pod is None:
+        return "openclaw", OCE_GATEWAY_CONTAINER
+    runtime = pod["runtime"]
+    if runtime in OAE_NOT_CALLABLE:
+        return None
+    kind, container = OAE_RUNTIMES.get(runtime, ("openclaw", OCE_GATEWAY_CONTAINER))
+    return (kind, container) if container in pod["containers"] else None
+
+
 async def _oce_agents() -> list[Agent]:
-    """Embedded OpenClaw Agents with a deployed version that are meant to be running."""
-    def fetch() -> list[Agent]:
+    """Deployed Agents meant to be running whose gateway pod can take a phone request."""
+    def fetch() -> list[dict]:
         found = []
         # A Namespace service key (the least-privilege choice) may only read its own Namespace.
         scoped = _oce_key().get("namespaceId")
@@ -124,13 +164,24 @@ async def _oce_agents() -> list[Agent]:
         for ns_id in namespaces:
             for a in _oce_get(f"/namespaces/{ns_id}/agents").get("data", []):
                 if (a.get("status") == "active" and a.get("activeRevisionId")
-                        and a.get("desiredRuntimeState") == "running" and a.get("executionMode") == "embedded"):
-                    found.append(Agent(_tool_name(a["name"]), a["name"], "openclaw", None, a["id"]))
+                        and a.get("desiredRuntimeState") == "running"
+                        and a.get("executionMode") in OCE_EXECUTION_MODES):
+                    found.append(a)
         return found
     try:
-        return await asyncio.to_thread(fetch)
+        listed = await asyncio.to_thread(fetch)
     except (OSError, ValueError, KeyError):  # OCE down, key missing or expired: offer no OCE agents
         return []
+    pods = await _oce_gateway_pods()
+    agents = []
+    for a in listed:
+        pod = pods.get(a["id"]) if pods is not None else None
+        if pods is not None and pod is None:
+            continue  # not running right now: don't offer it
+        kind = _oce_kind(pod)
+        if kind is not None:
+            agents.append(Agent(_tool_name(a["name"]), a["name"], kind[0], None, a["id"]))
+    return agents
 
 
 def _unique(agents: list[Agent]) -> list[Agent]:
@@ -189,20 +240,12 @@ def _kubectl(*args: str) -> list[str]:
     return [_which("kubectl", "/opt/oce/tools/bin/kubectl"), "--kubeconfig", OCE_KUBECONFIG, *args]
 
 
-async def _oce_gateway_pod(agent_id: str) -> tuple[str, str] | None:
-    """(Kubernetes namespace, pod) of the Agent's running gateway; looked up per request because
-    every deployment of a new version replaces the pod."""
-    out = await _run(_kubectl("get", "pods", "-A", "-l", f"openclaw.dev/agent={agent_id},openclaw.dev/workload-role=gateway",
-                              "--field-selector", "status.phase=Running", "-o", "json"))
-    try:
-        items = json.loads(out).get("items", [])
-    except ValueError:
-        return None
-    for pod in items:
-        names = [c.get("name") for c in pod.get("spec", {}).get("containers", [])]
-        if OCE_GATEWAY_CONTAINER in names and not pod["metadata"].get("deletionTimestamp"):
-            return pod["metadata"]["namespace"], pod["metadata"]["name"]
-    return None
+async def _oce_gateway_pod(agent_id: str) -> tuple[str, str, str] | None:
+    """(Kubernetes namespace, pod, container) of the Agent's running gateway; looked up per
+    request because every deployment of a new version replaces the pod."""
+    pod = ((await _oce_gateway_pods()) or {}).get(agent_id)
+    kind = _oce_kind(pod) if pod else None
+    return (pod["namespace"], pod["name"], kind[1]) if kind else None
 
 
 async def ask(agent: Agent, request: str, session: str) -> str:
@@ -215,8 +258,7 @@ async def ask(agent: Agent, request: str, session: str) -> str:
         target = await _oce_gateway_pod(agent.oce_agent)
         if target is None:
             return "(that agent is not running right now)"
-        argv = _kubectl("exec", "-n", target[0], target[1], "-c", OCE_GATEWAY_CONTAINER, "--",
-                        "sh", "-c", inner)
+        argv = _kubectl("exec", "-n", target[0], target[1], "-c", target[2], "--", "sh", "-c", inner)
     elif agent.sandbox:
         argv = [_which("openshell", "/usr/bin/openshell"), "sandbox", "exec", "-n", agent.sandbox, "--",
                 "sh", "-c", "cd /sandbox && HOME=/sandbox " + inner]

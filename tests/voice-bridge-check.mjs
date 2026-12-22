@@ -36,6 +36,13 @@ assert.match(agents, /"sandbox", "exec", "-n", agent\.sandbox/, 'sandboxed agent
 assert.doesNotMatch(agents, /127\.0\.0\.1:\d+|\/v1\/responses|API_SERVER_KEY/, 'agents.py must not use agent network APIs or keys')
 assert.match(agents, /stdin=asyncio\.subprocess\.DEVNULL/, 'agent subprocesses must not inherit stdin')
 assert.match(agents, /_ready_sandboxes/, 'discovery must skip registry entries whose sandbox is gone')
+// OAE Agents: the gateway pod's oae.dev/runtime label picks the CLI and container (2026-12-22):
+// Hermes runs `hermes` in its `hermes` container; Claude Gateway (no shell) is never offered;
+// Dedicated (Codex) Agents answer through their gateway like Embedded ones.
+assert.match(agents, /OAE_RUNTIMES = \{"hermes": \("hermes", "hermes"\)\}/)
+assert.match(agents, /OAE_NOT_CALLABLE = frozenset\(\{"claude-gateway"\}\)/)
+assert.match(agents, /OCE_EXECUTION_MODES = frozenset\(\{"embedded", "dedicated"\}\)/)
+assert.match(agents, /"-c", target\[2\], "--", "sh", "-c", inner/, 'OCE requests must run in the container the pod calls for')
 
 // Voice engine: Trelis (Dialt has been retired). Caller audio goes as PCM16 8 kHz: the documented
 // `mulaw` input value is refused with HTTP 403 (2026-12-22).
