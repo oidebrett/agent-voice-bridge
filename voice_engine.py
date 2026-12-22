@@ -1,7 +1,7 @@
 """One phone call through the Trelis cascaded voice agent (wss://api.trelis.com/v1/duplex/speech).
 
 Trelis holds the conversation: speech recognition, the language model, the voice, turn-taking and
-barge-in detection, and the greeting. This module is the glue Dialt's engine used to be:
+barge-in detection, and the greeting. This module joins it to the phone line:
 
 - caller mu-law 8 kHz -> PCM16 8 kHz -> Trelis (`input_encoding=pcm_s16le&input_sample_rate=8000`;
   the documented `mulaw` value is refused with HTTP 403, 2026-12-22);
@@ -60,7 +60,7 @@ class CallSettings:
     silence_nudge_s: float
     silence_end_s: float
     # Caller audio is dropped until the greeting starts (at most this long): an early "Hello?"
-    # would only barge in on it (2026-10-23 on Dialt; Trelis's Pipecat plugin does the same).
+    # would only barge in on it (seen 2026-10-23; Trelis's Pipecat plugin does the same).
     hold_caller_s: float = 6.0
 
 

@@ -1,4 +1,4 @@
-# Voice engine: the Trelis cascaded voice agent (Dialt, used until 2026-12, has been retired).
+# Voice engine: the Trelis cascaded voice agent.
 trelis==2.1.0
 soxr==1.2.0
 numpy==2.4.6

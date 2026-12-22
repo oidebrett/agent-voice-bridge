@@ -8,7 +8,7 @@
 #   VOICE_PROVIDER      telnyx | twilio
 #   VOICE_PUBLIC_HOST   the box's existing public hostname (voice uses /telnyx/* or /twilio/* on it)
 #   VOICE_PHONE_NUMBER  E.164, e.g. +35319646444 (must be on the provider account)
-#   TRELIS_API_KEY      console.trelis.com (the voice agent; Dialt has been retired)
+#   TRELIS_API_KEY      console.trelis.com (the voice agent)
 #   TELNYX_API_KEY                              (provider=telnyx)
 #   TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN      (provider=twilio)
 # Optional:

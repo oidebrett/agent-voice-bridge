@@ -19,8 +19,7 @@ Phone ⇄ Telnyx | Twilio ──webhook + media stream──▶ bridge.py (host,
   agent API, port, key or config change is needed (NemoClaw disables OpenClaw config hot-reload, so
   enabling `/v1/responses` would need a gateway restart — avoided).
 - **Voice engine: the Trelis cascaded voice agent** (`wss://api.trelis.com/v1/duplex/speech`,
-  `voice_engine.py`). Dialt, which this bridge used until December 2026, has been retired. Trelis
-  does speech, the language model, the voice, turn-taking, barge-in detection and the greeting; the
+  `voice_engine.py`). Trelis does speech, the language model, the voice, turn-taking, barge-in detection and the greeting; the
   bridge converts the audio (caller μ-law 8 kHz → PCM16 8 kHz; voice 24 kHz → μ-law 8 kHz, paced),
   clears the phone's buffer on barge-in, and does silence check-ins and hang-up itself.
 - **AgentGateway:** one shared number; agents are discovered per call from the NemoClaw registry
@@ -31,7 +30,8 @@ Phone ⇄ Telnyx | Twilio ──webhook + media stream──▶ bridge.py (host,
   when nobody is speaking (text sent mid-reply would cut the reply off), and the voice speaks it.
   While an agent works the caller hears a short update every `VOICE_PROGRESS_SECONDS` (20).
 - **Providers** are enabled by credentials; both share the same engine (`telephony.PhoneLine`).
-  `telephony.py` holds the provider plumbing kept from dialt-recipes (Apache-2.0).
+  `telephony.py` holds the provider plumbing, adapted from Trelis Research's open-source telephony
+  recipes (Apache-2.0; licence and notice in `third_party/`).
 - **Ending a call:** the voice has an `end_call` tool; if it says goodbye without using it, a
   short goodbye from the caller answered by one from the voice ends the call.
 - **Access defaults to open** (user decision 2026-10-22). Lockdown switches exist:

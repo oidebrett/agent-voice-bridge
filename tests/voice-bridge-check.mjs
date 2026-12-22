@@ -45,7 +45,7 @@ assert.match(agents, /OAE_NOT_CALLABLE = frozenset\(\{"claude-gateway"\}\)/)
 assert.match(agents, /OCE_EXECUTION_MODES = frozenset\(\{"embedded", "dedicated"\}\)/)
 assert.match(agents, /"-c", target\[2\], "--", "sh", "-c", inner/, 'OCE requests must run in the container the pod calls for')
 
-// Voice engine: Trelis (Dialt has been retired). Caller audio goes as PCM16 8 kHz: the documented
+// Voice engine: Trelis, and nothing left of the retired engine. Caller audio goes as PCM16 8 kHz: the documented
 // `mulaw` input value is refused with HTTP 403 (2026-12-22).
 assert.doesNotMatch(read('requirements.txt') + bridge + engine, /dialt_recipes|from dialt |dialt-sdk|DIALT_API_KEY/, 'no Dialt code or settings left')
 assert.match(engine, /voice_agent\([\s\S]{0,200}input_encoding="pcm_s16le",\s+input_sample_rate=LINE_SR/)

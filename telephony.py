@@ -1,9 +1,8 @@
 """Phone-provider plumbing: webhook signatures, media-stream handshakes, G.711 and paced playback.
 
-Adapted from dialt-recipes (github.com/TrelisResearch/dialt-recipes @ e2a096e, Apache-2.0):
-`telnyx.py`, `telephony_audio.py` and the transport half of `twilio.py`. Dialt has been retired, so
-the recipes' engine (which spoke to api.dialt.com) is gone; these provider-side pieces are kept
-here because they don't depend on the voice engine at all.
+Adapted, under the Apache License 2.0, from Trelis Research's telephony recipes (commit e2a096e):
+`telnyx.py`, `telephony_audio.py` and the transport half of `twilio.py`. Only the provider-side
+pieces are used; source, licence and notice are in `third_party/`.
 
 Outbound audio is paced at the line's own rate: one 20 ms frame per 20 ms, at most
 OUTBOUND_LEAD_MS ahead, with a playback mark every MARK_EVERY_MS. The recipe authors measured

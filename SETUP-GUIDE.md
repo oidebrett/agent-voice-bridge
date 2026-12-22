@@ -16,8 +16,6 @@ up for you.
    cost about $0.90 per connected hour).
 2. Create an API key and copy it (it starts with `tk_live_`).
 
-Dialt, which this used before, has been retired: a Dialt key no longer works.
-
 ## 2a. Telnyx (about 10 minutes, plus any number paperwork)
 
 1. Sign up at [telnyx.com](https://telnyx.com) and **upgrade your account level** (Account →

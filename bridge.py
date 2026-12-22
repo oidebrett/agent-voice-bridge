@@ -80,7 +80,7 @@ def load_config() -> Config:
     if parsed.scheme != "https" or not parsed.hostname or parsed.path or parsed.query:
         raise RuntimeError("PUBLIC_BASE_URL must be an HTTPS origin, e.g. https://agents.example.com")
     if not _env("TRELIS_API_KEY"):
-        raise RuntimeError("TRELIS_API_KEY is required (console.trelis.com); Dialt has been retired")
+        raise RuntimeError("TRELIS_API_KEY is required (console.trelis.com)")
     voice = _env("TRELIS_VOICE").lower() or None
     if voice and voice not in TRELIS_VOICES:
         logger.warning("TRELIS_VOICE=%s is not a Trelis voice (%s); using the default", voice, ", ".join(TRELIS_VOICES))
