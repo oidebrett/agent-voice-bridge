@@ -370,6 +370,17 @@ async def telnyx_command(call_id: str, action: str, **params) -> None:
         r.raise_for_status()
 
 
+# ring.py sets this Telnyx client_state on the calls it places (base64 of the text).
+RING_CLIENT_STATE = "agent-voice-ring"
+
+
+def _client_state(payload: dict) -> str:
+    try:
+        return base64.b64decode(payload.get("client_state") or "").decode()
+    except (ValueError, UnicodeDecodeError):
+        return ""
+
+
 def telnyx_stream_params() -> dict:
     return {"stream_url": CONFIG.ws_url("/telnyx/media"), "stream_track": "inbound_track",
             "stream_codec": "PCMU", "stream_bidirectional_mode": "rtp",
@@ -395,10 +406,12 @@ async def telnyx_voice(request: Request) -> Response:
             else:
                 logger.info("[telnyx] answering call from %s", caller)
                 await telnyx_command(payload["call_control_id"], "answer", **telnyx_stream_params())
-        elif event["event_type"] == "call.answered" and payload.get("direction") != "incoming":
-            # Outbound (agent-voice-ring): start the media stream only now. Streaming from the
-            # dial itself connects the voice while the phone is still ringing, so the greeting is
-            # spoken into the ring and the person answering never hears it (2026-10-22 call).
+        elif event["event_type"] == "call.answered" and _client_state(payload) == RING_CLIENT_STATE:
+            # Outbound (agent-voice-ring tags its calls): start the media stream only now.
+            # Streaming from the dial itself connects the voice while the phone is still ringing,
+            # so the greeting is spoken into the ring (2026-10-22 call). Not for inbound calls:
+            # `answer` already streams, and call.answered's direction is not "incoming", so a
+            # direction check started a second stream (Telnyx 422, then 202; 2026-12-22 call).
             await telnyx_command(payload["call_control_id"], "streaming_start", **telnyx_stream_params())
         elif event["event_type"] == "streaming.failed":
             await telnyx_command(payload["call_control_id"], "hangup")

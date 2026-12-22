@@ -76,7 +76,8 @@ assert.match(engine, /trelis session request_id=%s/)
 assert.match(bridge, /DEBUG_AUDIO = os\.environ\.get\("VOICE_DEBUG_AUDIO", ""\)/)
 assert.match(bridge, /os\.O_CREAT \| os\.O_TRUNC, 0o600/)
 // Outbound Telnyx calls stream only once answered, else the greeting plays into the ringing.
-assert.match(bridge, /"call\.answered"[\s\S]{0,400}"streaming_start", \*\*telnyx_stream_params\(\)/, 'outbound Telnyx calls must start streaming on call.answered')
+assert.match(bridge, /"call\.answered" and _client_state\(payload\) == RING_CLIENT_STATE:[\s\S]{0,600}"streaming_start", \*\*telnyx_stream_params\(\)/, 'only our own outbound Telnyx calls start streaming on call.answered')
+assert.match(read('ring.py'), /"client_state": base64\.b64encode\(b"agent-voice-ring"\)/, 'ring.py must tag its calls')
 assert.doesNotMatch(read('ring.py'), /"stream_url"/, 'ring.py must not stream from the dial (greeting lost while ringing)')
 // Caller audio is held until the greeting starts, else an early "Hello?" barges in on it.
 assert.match(engine, /if not self\._greeting_started\.is_set\(\):\s+if self\._loop\.time\(\) < hold_until:\s+continue/, 'calls must hold caller audio until the greeting starts')
