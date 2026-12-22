@@ -67,7 +67,7 @@ class CallSettings:
 @dataclass
 class CallHooks:
     # (call_id, name, arguments) -> content sent back as tool.result within Trelis's 30 s.
-    on_tool_call: Callable[[str, str, dict[str, Any]], Awaitable[str]]
+    on_tool_call: Callable[[str, str, dict[str, Any]], Awaitable[str | None]]  # None = no result
     # Caller mu-law frame -> mu-law frame (A-law fix, debug dump). Identity if None.
     caller_filter: Callable[[bytes], bytes] | None = None
     # True while background work is running: no silence check-ins then (progress notes cover it).
@@ -95,6 +95,10 @@ class VoiceCall:
         self._quiet_since = self._loop.time()
         self._notes: asyncio.Queue[tuple[str, bool]] = asyncio.Queue()
         self._end_requested = False
+        self._goodbye_said = False        # the voice has said goodbye: hang up once it has played
+        self._last_reply = ""
+        self._last_reply_at = 0.0
+        self._last_audio_at = 0.0
 
     # --- what the host calls -------------------------------------------------------------
 
@@ -105,6 +109,19 @@ class VoiceCall:
     def line_free(self) -> bool:
         return (self._session is not None and not self._responding and not self._caller_talking()
                 and self._notes.empty() and self.player.buffered_ms() < 200)
+
+    def hang_up(self) -> str | None:
+        """The voice called end_call. Returns the tool result to send: None once it has said
+        goodbye, because any result, even "", sets off one more reply ("Call ended.", "The call
+        has ended."); otherwise a prompt for a short goodbye, because with no result Trelis holds
+        the reply open and the caller hears silence (2026-12-22 tests)."""
+        recent = self._loop.time() - self._last_reply_at < 15
+        if GOODBYE.search(self._agent_text) or (recent and GOODBYE.search(self._last_reply)):
+            self._goodbye_said = True
+            self.end_after_reply()
+            return None
+        self.end_after_reply()
+        return "Say a short goodbye now and nothing else."
 
     def end_after_reply(self) -> None:
         """Hang up once the voice has finished speaking (its goodbye). Safe to call twice."""
@@ -193,6 +210,7 @@ class VoiceCall:
                             json.dumps({k: v for k, v in event.items() if k != "type"}, default=str)[:240])
             if kind == "agent.audio.delta":
                 self._start_reply()
+                self._last_audio_at = self._loop.time()
                 self._greeting_started.set()
                 pcm = np.frombuffer(base64.b64decode(event.get("audio", "")), dtype="<i2")
                 self.player.queue(encode_mulaw(self._resampler.resample_chunk(pcm)))
@@ -232,7 +250,8 @@ class VoiceCall:
         except Exception:  # noqa: BLE001 - a failed tool is a result, not a crashed call
             logger.exception("[%s] tool %s failed", self.provider, name)
             content = "That tool failed. Tell the caller plainly."
-        await self._quietly(session.send_tool_result(call_id, content))
+        if content is not None:  # None: answer nothing (end_call; a result would set off a reply)
+            await self._quietly(session.send_tool_result(call_id, content))
 
     def _start_reply(self) -> None:
         self._responding = True
@@ -248,6 +267,8 @@ class VoiceCall:
                 and len(self._last_caller_said.split()) <= GOODBYE_MAX_WORDS):
             logger.info("[%s] caller and voice said goodbye: ending the call", self.provider)
             self.end_after_reply()
+        if said:
+            self._last_reply, self._last_reply_at = said, self._loop.time()
         self._agent_text = ""
         self._responding = False
         self._quiet_since = self._loop.time()
@@ -312,7 +333,10 @@ class VoiceCall:
     async def _end_after_reply(self) -> None:
         await asyncio.sleep(1.5)  # let the goodbye start
         for _ in range(100):      # at most ~20 s of goodbye
-            if not self._responding and self._notes.empty():
+            if self._goodbye_said:  # no reply will end it (no tool result): wait for its audio
+                if self.player.idle() and self._loop.time() - self._last_audio_at > 0.8:
+                    break
+            elif not self._responding and self._notes.empty():
                 break
             await asyncio.sleep(0.2)
         self.hooks.end_call.set()

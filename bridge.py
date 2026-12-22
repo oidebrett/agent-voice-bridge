@@ -253,7 +253,8 @@ async def bridge_call(provider: str, line: PhoneLine, call_id: str) -> None:
                 if call is not None and call.line_free():
                     waited = int(asyncio.get_running_loop().time() - started)
                     call.say(note(f"{agent.name} is still working on it ({waited} s so far); no answer "
-                                  "yet. Briefly tell the caller you're still on it."), retry=False)
+                                  "yet. Tell the caller in under ten words that it's still working."),
+                             retry=False)
 
         posted = asyncio.create_task(keep_caller_posted())
         try:
@@ -275,15 +276,13 @@ async def bridge_call(provider: str, line: PhoneLine, call_id: str) -> None:
                     asyncio.get_running_loop().time() - started, reply[:300])
         if call is not None:
             call.say(note(f"{agent.name} has answered the request \"{request[:200]}\": {reply[:3000]}\n"
-                          "Tell the caller what it found, briefly, in one or two spoken sentences."))
+                          "Tell the caller what it found in one or two spoken sentences. Leave out "
+                          "hashes, IDs, URLs and other codes unless the caller asked for them."))
 
-    async def on_tool_call(tool_call_id: str, name: str, args: dict) -> str:
+    async def on_tool_call(tool_call_id: str, name: str, args: dict) -> str | None:
         if name == END_CALL_TOOL:
             logger.info("[%s] the voice ended the call", provider)
-            if call is not None:
-                call.end_after_reply()
-            # Not "say goodbye if you haven't": it already has, and said it twice (2026-12-22 test).
-            return "Hanging up now. Say nothing more."
+            return call.hang_up() if call is not None else None
         agent = by_tool.get(name)
         if agent is None:
             return "That agent is not available."
@@ -292,9 +291,9 @@ async def bridge_call(provider: str, line: PhoneLine, call_id: str) -> None:
         job = asyncio.create_task(run_agent(agent, request))
         jobs.add(job)
         job.add_done_callback(jobs.discard)
-        return (f"Started: {agent.name} is working on it in the background. Tell the caller briefly "
-                "that you've asked, then keep talking. Its answer will arrive as a system note; "
-                "never guess it.")
+        return (f"Started: {agent.name} is working on it in the background. Tell the caller in a few "
+                "words that you've asked, then wait. Its answer will arrive as a system note; never "
+                "guess it.")
 
     async def call_timer() -> None:
         await asyncio.sleep(CONFIG.max_call_seconds)
