@@ -11,6 +11,7 @@ const agents = read('agents.py')
 const route = read('ensure-route.sh')
 const install = read('install.sh')
 const reqs = read('requirements.txt')
+const instructions = read('instructions.md')
 
 // Only the provider paths are public, on the box's existing host.
 assert.match(route, /PathPrefix\(\\`\/telnyx\/\\`\) \|\| PathPrefix\(\\`\/twilio\/\\`\)/, 'route must expose only /telnyx/* and /twilio/*')
@@ -74,6 +75,15 @@ assert.match(engine, /if kind not in QUIET_EVENTS:/)
 // The call ends: an end_call tool, and a goodbye safety net when the voice forgets it.
 assert.match(bridge, /END_CALL_TOOL = "end_call"/)
 assert.match(engine, /caller and voice said goodbye: ending the call/)
+// end_call after a goodbye sends NO tool result: any result set off "Call ended." (2026-12-22).
+// Without a goodbye it asks for one, or Trelis holds the reply open in silence.
+assert.match(bridge, /return call\.hang_up\(\) if call is not None else None/)
+assert.match(engine, /if content is not None:/, 'a None tool result must not be sent')
+assert.match(engine, /return "Say a short goodbye now and nothing else\."/)
+assert.match(engine, /if self\._goodbye_said:/, 'after a goodbye, hang up on its audio, not on a reply end')
+// Spoken style: no codes read out, short waits (2026-12-22 calls spelled build hashes).
+assert.match(instructions, /Never spell out codes, hashes, IDs/)
+assert.match(instructions, /never announce that the call has ended/)
 // Long agent jobs: the caller hears periodic updates, and the log says how long the agent took.
 assert.match(bridge, /async def keep_caller_posted\(\)[\s\S]{0,600}call\.line_free\(\)/, 'agent jobs must post spoken progress, only when the line is free')
 assert.match(bridge, /call ended while %s was still working/)
