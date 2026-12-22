@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install (or reconfigure) the agent voice bridge: phone calls via Dialt + Telnyx or Twilio,
+# Install (or reconfigure) the agent voice bridge: phone calls via Trelis + Telnyx or Twilio,
 # answered by the OpenClaw / Hermes agents on this box. Run as root. Idempotent.
 #
 # Required environment:
@@ -8,11 +8,11 @@
 #   VOICE_PROVIDER      telnyx | twilio
 #   VOICE_PUBLIC_HOST   the box's existing public hostname (voice uses /telnyx/* or /twilio/* on it)
 #   VOICE_PHONE_NUMBER  E.164, e.g. +35319646444 (must be on the provider account)
-#   DIALT_API_KEY
+#   TRELIS_API_KEY      console.trelis.com (the voice agent; Dialt has been retired)
 #   TELNYX_API_KEY                              (provider=telnyx)
 #   TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN      (provider=twilio)
 # Optional:
-#   VOICE_GREETING, VOICE_ALLOWED_CALLERS (comma-separated E.164; blank = anyone may call),
+#   TRELIS_VOICE (aoife, conor, claire, hannah, oliver, maya, ethan, arjun), VOICE_GREETING, VOICE_ALLOWED_CALLERS (comma-separated E.164; blank = anyone may call),
 #   VOICE_AGENT_NAME (standalone boxes), VOICE_MAX_CALLS, VOICE_MAX_CALL_SECONDS,
 #   VOICE_SILENCE_NUDGE_SECONDS (8), VOICE_SILENCE_END_SECONDS (30),
 #   OCE_URL, OCE_SERVICE_KEY_FILE, OCE_KUBECONFIG (mode oce; files must already exist, root-only),
@@ -31,7 +31,7 @@ DIR=${VOICE_DIR:-/opt/agent-voice}
 SERVICE=${VOICE_SERVICE:-systemd}
 case "$SERVICE" in systemd|none) ;; *) echo "agent-voice: bad VOICE_SERVICE $SERVICE (systemd|none)" >&2; exit 1 ;; esac
 need() { [ -n "${!1:-}" ] || { echo "agent-voice: $1 is required" >&2; exit 1; }; }
-for v in VOICE_MODE VOICE_PROVIDER VOICE_PUBLIC_HOST VOICE_PHONE_NUMBER DIALT_API_KEY; do need "$v"; done
+for v in VOICE_MODE VOICE_PROVIDER VOICE_PUBLIC_HOST VOICE_PHONE_NUMBER TRELIS_API_KEY; do need "$v"; done
 for m in ${VOICE_MODE//,/ }; do
   case "$m" in agentgateway|openclaw|hermes|oce) ;; *) echo "agent-voice: bad VOICE_MODE $VOICE_MODE" >&2; exit 1 ;; esac
 done
@@ -55,7 +55,7 @@ if [ -z "$SRC" ]; then
   git -C "$DIR/src" checkout --quiet FETCH_HEAD
   SRC=$DIR/src
 fi
-for f in bridge.py agents.py provision.py ring.py envfile.py instructions.md requirements.txt ensure-route.sh; do
+for f in bridge.py voice_engine.py telephony.py agents.py provision.py ring.py envfile.py instructions.md requirements.txt ensure-route.sh; do
   install -m 600 "$SRC/$f" "$DIR/app/$f"
 done
 chmod 700 "$DIR/app/ensure-route.sh"
@@ -76,7 +76,8 @@ umask 077
   echo "PUBLIC_BASE_URL=https://$VOICE_PUBLIC_HOST"
   echo "VOICE_PHONE_NUMBER=${VOICE_PHONE_NUMBER// /}"
   echo "VOICE_PORT=${VOICE_PORT:-8095}"
-  echo "DIALT_API_KEY=$DIALT_API_KEY"
+  echo "TRELIS_API_KEY=$TRELIS_API_KEY"
+  [ -z "${TRELIS_VOICE:-}" ] || echo "TRELIS_VOICE=$TRELIS_VOICE"
   if [ "$VOICE_PROVIDER" = telnyx ]; then
     echo "TELNYX_API_KEY=$TELNYX_API_KEY"
   else
@@ -138,7 +139,7 @@ fi
 # 5. Services: the bridge, plus a timer that keeps its Traefik route and listen address right.
 cat > /etc/systemd/system/agent-voice.service <<'UNIT'
 [Unit]
-Description=Agent voice bridge (Dialt + Telnyx/Twilio -> OpenClaw/Hermes)
+Description=Agent voice bridge (Trelis + Telnyx/Twilio -> OpenClaw/Hermes)
 After=network-online.target docker.service
 Wants=network-online.target
 

@@ -1,6 +1,7 @@
-# Exact versions verified in the 2026-10-21/22 spike (Telnyx live calls, Twilio simulated + REST).
-dialt-sdk==0.49.0
-dialt-recipes @ git+https://github.com/dialt-ai/dialt-recipes@e2a096e52d9641c696bc7724673af3070a1d04f4
+# Voice engine: the Trelis cascaded voice agent (Dialt, used until 2026-12, has been retired).
+trelis==2.1.0
+soxr==1.2.0
+numpy==2.4.6
 fastapi==0.158.1
 uvicorn[standard]==0.54.0
 httpx==0.28.1

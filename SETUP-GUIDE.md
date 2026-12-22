@@ -1,19 +1,22 @@
 # Phone calls with your agents — setup guide
 
 Call your OpenClaw or Hermes agents on a normal phone number, or have them ring you. A voice
-assistant (Dialt) holds the conversation and hands real work to your agents in the background, so
+assistant (Trelis) holds the conversation and hands real work to your agents in the background, so
 you can keep talking while they work and hear the answer when it's ready.
 
-You need three things: a **Dialt API key**, an account with a **phone provider** (Telnyx *or*
+You need three things: a **Trelis API key**, an account with a **phone provider** (Telnyx *or*
 Twilio) and **a phone number** on that account. You bring your own accounts and pay them directly.
 Paste the details into the **Phone calls (voice)** card when you create your AgentGateway,
 OpenClaw or Hermes deployment. Everything else (webhooks, routing the number to your box) is set
 up for you.
 
-## 1. Dialt (about 2 minutes)
+## 1. Trelis (about 2 minutes)
 
-1. Sign up at [dialt.com](https://dialt.com) and add billing.
-2. Open **Account → API keys**, create a key and copy it (it starts with `dk_`).
+1. Sign up at [console.trelis.com](https://console.trelis.com) and add credit (prepaid; calls
+   cost about $0.90 per connected hour).
+2. Create an API key and copy it (it starts with `tk_live_`).
+
+Dialt, which this used before, has been retired: a Dialt key no longer works.
 
 ## 2a. Telnyx (about 10 minutes, plus any number paperwork)
 
@@ -45,7 +48,7 @@ We set the number's incoming-call webhook for you.
 | Field | What to enter |
 |---|---|
 | Phone provider | Telnyx or Twilio |
-| Dialt API key | from step 1 |
+| Trelis API key | from step 1 |
 | Telnyx API key *or* Twilio Account SID + Auth Token | from step 2 |
 | Phone number | the number you bought, in international format, e.g. `+35319646444` |
 | Allowed callers (optional) | comma-separated numbers allowed to call in. **Leave blank and anyone who calls the number can talk to your agents.** |
@@ -60,7 +63,7 @@ We set the number's incoming-call webhook for you.
   can keep chatting, and the answer is read out when it arrives.
 - **Change what callers hear first:** the *Call greeting* box on your deployment's dashboard page.
   It applies from the next call; *Reset to default* goes back to the greeting that names your
-  agents. A greeting set on dialt.com is not used, because the bridge sends its own.
+  agents.
 
 ## Troubleshooting
 
@@ -72,6 +75,8 @@ We set the number's incoming-call webhook for you.
 | The call connects but the agent never answers | Check the agent is running (dashboard), then `journalctl -u agent-voice -f` in the VPS terminal. |
 | You changed your number or keys | Re-run the voice installer (see this repo's README). |
 
-**Privacy and cost:** calls are handled by Dialt and your phone provider under your own accounts.
-Transcripts are logged on your server (`journalctl -u agent-voice`). Dialt charges per minute of
-conversation, and your provider charges for the number and call minutes.
+**Privacy and cost:** calls are handled by Trelis (zero data retention) and your phone provider
+under your own accounts. Transcripts are logged on your server (`journalctl -u agent-voice`).
+Trelis charges per connected second (about $0.90 an hour), and your provider charges for the
+number and call minutes. The Trelis voice agent is a preview: English only, and at busy times a
+call can fail to connect.

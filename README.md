@@ -8,7 +8,7 @@ User guide: [SETUP-GUIDE.md](SETUP-GUIDE.md). Plan and decisions:
 
 ```
 Phone ⇄ Telnyx | Twilio ──webhook + media stream──▶ bridge.py (host, /opt/agent-voice)
-                                                       ├─ outbound wss ─▶ Dialt (voice agent)
+                                                       ├─ outbound wss ─▶ Trelis voice agent (api.trelis.com)
                                                        └─ CLI ─▶ OpenClaw / Hermes (sandboxed or standalone)
 ```
 
@@ -18,21 +18,34 @@ Phone ⇄ Telnyx | Twilio ──webhook + media stream──▶ bridge.py (host,
   sandbox via `openshell sandbox exec` on an AgentGateway, on the host for standalone boxes. No
   agent API, port, key or config change is needed (NemoClaw disables OpenClaw config hot-reload, so
   enabling `/v1/responses` would need a gateway restart — avoided).
+- **Voice engine: the Trelis cascaded voice agent** (`wss://api.trelis.com/v1/duplex/speech`,
+  `voice_engine.py`). Dialt, which this bridge used until December 2026, has been retired. Trelis
+  does speech, the language model, the voice, turn-taking, barge-in detection and the greeting; the
+  bridge converts the audio (caller μ-law 8 kHz → PCM16 8 kHz; voice 24 kHz → μ-law 8 kHz, paced),
+  clears the phone's buffer on barge-in, and does silence check-ins and hang-up itself.
 - **AgentGateway:** one shared number; agents are discovered per call from the NemoClaw registry
-  ∩ Ready sandboxes, one Dialt tool per sandbox; the caller picks by name.
-- **Agents are Dialt background tools** (`deferred`): the voice agent keeps talking while the agent
-  works, and speaks the result when it arrives.
-- **Providers** are enabled by credentials. Both share `dialt_recipes.twilio.run_call_bridge`.
+  ∩ Ready sandboxes, one tool per sandbox; the caller picks by name.
+- **Agents run in the background.** Trelis gives a tool 30 s and agents take minutes, so an agent
+  tool returns "started" at once; the voice says it has asked and keeps talking. When the agent
+  answers, the bridge sends the answer as a `[System note, not the caller: …]` text turn, only
+  when nobody is speaking (text sent mid-reply would cut the reply off), and the voice speaks it.
+  While an agent works the caller hears a short update every `VOICE_PROGRESS_SECONDS` (20).
+- **Providers** are enabled by credentials; both share the same engine (`telephony.PhoneLine`).
+  `telephony.py` holds the provider plumbing kept from dialt-recipes (Apache-2.0).
+- **Ending a call:** the voice has an `end_call` tool; if it says goodbye without using it, a
+  short goodbye from the caller answered by one from the voice ends the call.
 - **Access defaults to open** (user decision 2026-10-22). Lockdown switches exist:
   `VOICE_ALLOWED_CALLERS`, `VOICE_MAX_CALLS` (3), `VOICE_MAX_CALL_SECONDS` (1200).
 - **Silence:** after `VOICE_SILENCE_NUDGE_SECONDS` (8) of caller silence the voice checks in; after
-  `VOICE_SILENCE_END_SECONDS` (30) more it signs off. Every Dialt event is logged (`journalctl -u agent-voice`).
-- **Greeting:** the bridge always sends an inline Dialt mode with its own opener, so a greeting
-  saved on dialt.com (which belongs to a saved *design*) never applies. The opener is read per call
-  from `/opt/agent-voice/greeting.txt` (written by the manidae dashboard over SSH; no restart),
-  then `VOICE_GREETING`, then a generated one naming the agents. Max 300 characters (Dialt's cap).
-  Caller audio is held back until Dialt starts the greeting (at most 6 s): if Dialt hears the
-  caller's "Hello?" first it skips the greeting entirely (real call, 2026-10-23).
+  `VOICE_SILENCE_END_SECONDS` (30) more it signs off and hangs up. Every Trelis event is logged
+  (`journalctl -u agent-voice`), with the call's Trelis `request_id` and cost.
+- **Greeting:** read per call from `/opt/agent-voice/greeting.txt` (written by the manidae
+  dashboard over SSH; no restart), then `VOICE_GREETING`, then a generated one naming the agents.
+  Max 300 characters. Caller audio is held back until the greeting starts (at most 6 s), so the
+  caller's "Hello?" doesn't interrupt it.
+- **Voice:** `TRELIS_VOICE` = aoife (default), conor, claire, hannah, oliver, maya, ethan or arjun.
+- **Limits of the Trelis preview** (2026-12-22): English only; limited capacity (a full service
+  fails the call at start, `backend_unavailable`); a dropped Trelis connection ends the call.
 
 ## Install / reconfigure
 
@@ -40,7 +53,7 @@ manidae-cloud runs this automatically when the Phone calls (voice) card is fille
 
 ```bash
 VOICE_MODE=agentgateway VOICE_PROVIDER=telnyx VOICE_PUBLIC_HOST=openshell-controller.example.com \
-VOICE_PHONE_NUMBER=+35319646444 DIALT_API_KEY=dk_... TELNYX_API_KEY=KEY... \
+VOICE_PHONE_NUMBER=+35319646444 TRELIS_API_KEY=tk_live_... TELNYX_API_KEY=KEY... \
 VOICE_REF=<tag or commit> bash -c "$(curl -fsSL https://raw.githubusercontent.com/oidebrett/agent-voice-bridge/<tag or commit>/install.sh)"
 ```
 
@@ -61,7 +74,9 @@ Turn off: `systemctl disable --now agent-voice agent-voice-route.timer && rm /et
 
 | File | Role |
 |---|---|
-| `bridge.py` | FastAPI app: Telnyx + Twilio webhooks/media, Dialt session, caps, transcript logs |
+| `bridge.py` | FastAPI app: Telnyx + Twilio webhooks/media, agent tools, prompt + greeting, caps |
+| `voice_engine.py` | One call through the Trelis voice agent: audio, barge-in, tool calls, notes, silence, hang-up |
+| `telephony.py` | Provider plumbing: signatures, stream handshakes, G.711 μ-law, paced playback |
 | `agents.py` | Agent discovery + CLI adapters |
 | `provision.py` | Points the number at this box via the provider API (Telnyx app/webhook/public key; Twilio VoiceUrl) |
 | `ring.py` | Outbound test call (`agent-voice-ring`) |

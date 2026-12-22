@@ -1,11 +1,13 @@
-"""Agent voice bridge: phone calls (Telnyx or Twilio) -> Dialt voice agent -> OpenClaw / Hermes.
+"""Agent voice bridge: phone calls (Telnyx or Twilio) -> Trelis voice agent -> OpenClaw / Hermes.
 
-Built on dialt-recipes: both phone providers share `dialt_recipes.twilio.run_call_bridge` (audio
-pacing, barge-in, tool dispatch). Only webhook verification, answering and hangup differ per
-provider. A provider is enabled when its credentials are in the environment (/opt/agent-voice/.env).
+The Trelis cascaded voice agent holds the conversation (voice_engine.py); this file is the host:
+provider webhooks and media streams, which agents a call can reach, and what their tools do. A
+provider is enabled when its credentials are in the environment (/opt/agent-voice/.env).
 
-Agents are Dialt *background* tools: the voice agent tells the caller it is on it and keeps
-talking; the agent's answer is spoken when it arrives. See agents.py for how agents are reached.
+Agents run in the background: Trelis gives a tool 30 s, an agent can take minutes. The agent tool
+answers at once ("started"), the voice tells the caller it has asked and keeps talking, and when
+the agent answers the bridge hands the answer to the voice as a note, which it speaks as soon as
+the line is free. See agents.py for how agents are reached.
 """
 
 from __future__ import annotations
@@ -24,19 +26,14 @@ from uuid import NAMESPACE_URL, uuid5
 import httpx
 import numpy as np
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-from dialt import DEFAULT_REALTIME_URL, DialtMode
-from dialt_recipes.telephony_audio import decode_mulaw, encode_mulaw
-from dialt_recipes.telnyx import TelnyxMediaSocket
-from dialt_recipes.telnyx import receive_stream_start as telnyx_stream_start
-from dialt_recipes.telnyx import signature_is_valid as telnyx_signature_is_valid
-from dialt_recipes.twilio import (
-    BridgeHooks, ToolError, TwilioBridgeSettings, connect_stream_twiml, run_call_bridge,
-    twilio_signature_is_valid,
-)
-from dialt_recipes.twilio import receive_stream_start as twilio_stream_start
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 
 import agents
+from telephony import (
+    PhoneLine, connect_stream_twiml, decode_mulaw, encode_mulaw, telnyx_signature_is_valid,
+    telnyx_stream_start, twilio_signature_is_valid, twilio_stream_start,
+)
+from voice_engine import CallHooks, CallSettings, VoiceCall
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("agent_voice")
@@ -46,7 +43,10 @@ DEFAULT_INSTRUCTIONS = (Path(__file__).parent / "instructions.md").read_text().s
 # change needs no restart and never drops a call in progress. Absent or empty = the default.
 GREETING_FILE = Path(os.environ.get("VOICE_GREETING_FILE",
                                     os.path.join(os.environ.get("VOICE_DIR", "/opt/agent-voice"), "greeting.txt")))
-GREETING_MAX_CHARS = 300  # Dialt's cap on a session greeting
+GREETING_MAX_CHARS = 300  # the dashboard's limit; a greeting is one short spoken sentence or two
+# Trelis voice presets (2026-12-22). Anything else falls back to the default with a warning.
+TRELIS_VOICES = ("aoife", "conor", "claire", "hannah", "oliver", "maya", "ethan", "arjun")
+END_CALL_TOOL = "end_call"
 
 
 def _env(name: str, default: str = "") -> str:
@@ -55,16 +55,17 @@ def _env(name: str, default: str = "") -> str:
 
 @dataclass(frozen=True)
 class Config:
-    dialt_api_key: str
+    trelis_api_key: str
+    trelis_url: str
     public_base_url: str
-    dialt_url: str
     voice: str | None
+    language: str
     greeting: str | None          # None = generated from the agent list
     allowed_callers: frozenset[str]  # empty = anyone may call (allowlist off)
     max_calls: int
     max_call_seconds: int
     silence_nudge_s: float   # caller silent this long -> the voice checks in ("Are you still there?")
-    silence_end_s: float     # still silent this long after the nudge -> sign off and hang up
+    silence_end_s: float     # still silent this long after the check-in -> sign off and hang up
 
     def http_url(self, path: str) -> str:
         return self.public_base_url + path
@@ -78,11 +79,15 @@ def load_config() -> Config:
     parsed = urlsplit(base)
     if parsed.scheme != "https" or not parsed.hostname or parsed.path or parsed.query:
         raise RuntimeError("PUBLIC_BASE_URL must be an HTTPS origin, e.g. https://agents.example.com")
-    if not _env("DIALT_API_KEY"):
-        raise RuntimeError("DIALT_API_KEY is required")
+    if not _env("TRELIS_API_KEY"):
+        raise RuntimeError("TRELIS_API_KEY is required (console.trelis.com); Dialt has been retired")
+    voice = _env("TRELIS_VOICE").lower() or None
+    if voice and voice not in TRELIS_VOICES:
+        logger.warning("TRELIS_VOICE=%s is not a Trelis voice (%s); using the default", voice, ", ".join(TRELIS_VOICES))
+        voice = None
     callers = frozenset(n.strip().replace(" ", "") for n in _env("VOICE_ALLOWED_CALLERS").split(",") if n.strip())
-    return Config(dialt_api_key=_env("DIALT_API_KEY"), public_base_url=base,
-                  dialt_url=_env("DIALT_URL") or DEFAULT_REALTIME_URL, voice=_env("DIALT_VOICE") or None,
+    return Config(trelis_api_key=_env("TRELIS_API_KEY"), trelis_url=_env("TRELIS_URL") or "https://api.trelis.com",
+                  public_base_url=base, voice=voice, language=_env("VOICE_LANGUAGE") or "en",
                   greeting=_env("VOICE_GREETING") or None, allowed_callers=callers,
                   max_calls=int(_env("VOICE_MAX_CALLS", "3")),
                   max_call_seconds=int(_env("VOICE_MAX_CALL_SECONDS", "1200")),
@@ -107,18 +112,24 @@ def caller_allowed(number: str | None) -> bool:
     return not CONFIG.allowed_callers or (number or "").replace(" ", "") in CONFIG.allowed_callers
 
 
-# --- the conversation: Dialt mode built from the agents reachable right now ------------------
+# --- the conversation: prompt, greeting and tools built from the agents reachable right now ----
 
 def tool_manifest(found: list[agents.Agent]) -> list[dict]:
-    return [{
-        "name": a.tool, "status_label": f"Asking {a.name}",
+    tools = [{"type": "function", "function": {
+        "name": a.tool,
         "description": f"Send a task or question to the caller's {a.kind.capitalize()} agent '{a.name}'. "
-                       "It can browse, use tools and take minutes, so it runs in the background "
-                       "while you keep talking.",
+                       "It can browse, use tools and take minutes, so it runs in the background: this "
+                       "returns at once, and the answer arrives later as a system note.",
         "parameters": {"type": "object", "required": ["request"], "properties": {
             "request": {"type": "string", "description": "Full, self-contained instruction for the agent."}}},
-        "deferred": True, "deferred_timeout": 1800, "notify_on_complete": True, "timeout": 10,
-    } for a in found]
+    }} for a in found]
+    tools.append({"type": "function", "function": {
+        "name": END_CALL_TOOL,
+        "description": "Hang up. Use only after the caller says goodbye or asks to end the call, and "
+                       "after you have said goodbye.",
+        "parameters": {"type": "object", "properties": {}},
+    }})
+    return tools
 
 
 def instructions(found: list[agents.Agent]) -> str:
@@ -142,8 +153,6 @@ def custom_greeting() -> str | None:
 
 
 def greeting(found: list[agents.Agent]) -> str:
-    # The bridge always sends its own opener (an inline mode), so a greeting saved on dialt.com
-    # never applies to these calls; this is the place to change it.
     if custom := custom_greeting():
         return custom
     if len(found) > 1:
@@ -154,53 +163,7 @@ def greeting(found: list[agents.Agent]) -> str:
     return "Hi. Sorry, none of your agents are available right now."
 
 
-# Longest the caller's audio is held back waiting for Dialt's greeting (stream start -> welcome
-# turn was ~3 s on a real Telnyx call, 2026-10-23).
-GREETING_HOLD_SECONDS = 6.0
-
-
-class HoldCallerAudio:
-    """Drop the caller's audio until Dialt starts the greeting.
-
-    People answer with "Hello?". If Dialt hears that before its welcome turn starts, it skips
-    the greeting and just replies "Hello! How can I help you today?" (real call 2026-10-23), so
-    the caller never hears the greeting set on the dashboard. Once the greeting is under way
-    (or after GREETING_HOLD_SECONDS), audio flows normally and the caller can interrupt.
-    """
-
-    def __init__(self, socket, released: asyncio.Event, dump=None, codec=None) -> None:
-        self._socket, self._released = socket, released
-        self.frames = 0   # caller media frames received from the phone provider (diagnostics)
-        self._dump = dump  # VOICE_DEBUG_AUDIO: raw payload bytes, as received
-        self._codec = codec  # CallerCodec, or None to pass payloads through untouched
-
-    def __getattr__(self, name):
-        return getattr(self._socket, name)
-
-    async def iter_text(self):
-        deadline = asyncio.get_running_loop().time() + GREETING_HOLD_SECONDS
-        async for raw in self._socket.iter_text():
-            if '"media"' in raw:
-                self.frames += 1
-                if self._dump is not None or self._codec is not None:
-                    message = json.loads(raw)
-                    payload = message.get("media", {}).get("payload")
-                    if isinstance(payload, str):
-                        data = base64.b64decode(payload)
-                        if self._dump is not None:
-                            self._dump.write(data)
-                        if self._codec is not None:
-                            fixed = self._codec.to_mulaw(data)
-                            if fixed is not data:
-                                message["media"]["payload"] = base64.b64encode(fixed).decode()
-                                raw = json.dumps(message)
-            if not self._released.is_set():
-                if asyncio.get_running_loop().time() >= deadline:
-                    self._released.set()
-                elif json.loads(raw).get("event") == "media":
-                    continue
-            yield raw
-
+# --- caller audio ------------------------------------------------------------------------------
 
 def _alaw_to_mulaw_table() -> bytes:
     """G.711 A-law byte -> mu-law byte, via linear PCM (ITU-T G.711 A-law expansion)."""
@@ -217,9 +180,9 @@ class CallerCodec:
     """Telnyx says PCMU but can send the caller leg's A-law untouched (2026-11-01, Irish mobile).
 
     Decoded as mu-law, A-law sounds mumbled and clipped, with a -34 dB hiss over every pause, so
-    Dialt's speech detection rarely hears the caller stop and the call seems to go deaf. Decide
-    from the bytes themselves: the right decoding has the quieter pauses (A-law silence is
-    0xD5/0x55, which mu-law reads as about +/-700). Frames before the decision pass through.
+    speech detection rarely hears the caller stop and the call seems to go deaf. Decide from the
+    bytes themselves: the right decoding has the quieter pauses (A-law silence is 0xD5/0x55, which
+    mu-law reads as about +/-700). Frames before the decision pass through.
     """
 
     DECIDE_AFTER = 25  # frames (~0.5 s; the greeting hold drops these anyway)
@@ -248,196 +211,95 @@ class CallerCodec:
         return quiet_floor(as_alaw) < quiet_floor(as_mulaw) / 4
 
 
-# Diagnostics for bad caller audio (2026-11-01: Dialt's own copy of the caller audio was loud,
-# clipped and had a steady tone). With VOICE_DEBUG_AUDIO=1 each call keeps the raw media-stream
-# payload exactly as the phone provider sent it, and Telnyx records the call itself (dual channel),
-# so the two can be compared. Recordings hold caller audio: off by default, root-only, for tests.
+# Diagnostics for bad caller audio (2026-11-01: the voice engine's copy of the caller audio was
+# loud, clipped and had a steady tone). With VOICE_DEBUG_AUDIO=1 each call keeps the raw
+# media-stream payload exactly as the phone provider sent it, and Telnyx records the call itself
+# (dual channel), so the two can be compared. Recordings hold caller audio: off by default,
+# root-only, for tests.
 DEBUG_AUDIO = os.environ.get("VOICE_DEBUG_AUDIO", "").strip().lower() in ("1", "true", "yes")
 DEBUG_DIR = Path(os.environ.get("VOICE_DEBUG_DIR", "/var/lib/agent-voice/debug"))
 
-
 # Seconds between spoken "still working" updates while an agent runs.
 PROGRESS_EVERY_S = float(os.environ.get("VOICE_PROGRESS_SECONDS", "20"))
-# Seconds Dialt gets to start reading an agent's answer before the bridge asks it to reply.
-ANSWER_GRACE_S = float(os.environ.get("VOICE_ANSWER_GRACE_SECONDS", "5"))
-
-# Phone audio from Dialt is 8 kHz (the call engine connects with output_sample_rate=8000).
-TELEPHONY_SR = 8000
-# Never written to the log: ready / reconnected events carry a short-lived resume credential.
-SECRET_EVENT_FIELDS = frozenset({"resume_token"})
 
 
-def _loggable(data):
-    if isinstance(data, dict):
-        return {k: ("[redacted]" if k in SECRET_EVENT_FIELDS else _loggable(v)) for k, v in data.items()}
-    if isinstance(data, list):
-        return [_loggable(v) for v in data]
-    return data
+# --- one call ----------------------------------------------------------------------------------
+
+def note(text: str) -> str:
+    """A message for the voice from the bridge, never the caller's words (see instructions.md)."""
+    return f"[System note, not the caller: {text}]"
 
 
-# Dialt events too frequent or already logged as CALLER / VOICE lines.
-QUIET_EVENTS = frozenset({"audio", "text_delta", "asr", "conversation_item", "utterance"})
-
-
-async def bridge_call(provider: str, socket, stream_id: str, call_id: str, settings) -> None:
-    """Run one call through the shared engine with agent tools, deferral, caps and transcript logs."""
+async def bridge_call(provider: str, line: PhoneLine, call_id: str) -> None:
+    """Run one call: agent tools in the background, caps, transcript and timing logs."""
     session_id = hashlib.sha256(f"{provider}:{call_id}".encode()).hexdigest()
     agent_session = f"voice-{session_id[:16]}"
     found = await agents.discover()
     by_tool = {a.tool: a for a in found}
-    live: dict = {}
-    end_call = asyncio.Event()
-    greeting_started = asyncio.Event()
+    jobs: set[asyncio.Task] = set()
+    hooks = CallHooks(on_tool_call=lambda cid, name, args: on_tool_call(cid, name, args),
+                      busy=lambda: bool(jobs))
+    call: VoiceCall | None = None
 
-    pending_jobs: dict[str, list[str]] = {}   # tool name -> Dialt tool ids, oldest first
-
-    async def keep_caller_posted(tool_id: str, agent: agents.Agent):
-        """While the agent works, ask the voice for a short spoken update every PROGRESS_EVERY_S.
-
-        Without it the caller hears nothing between "I'll see to that now" and the answer: on
-        2026-10-31 that was 45 s of dead air and the caller hung up. reply=True speaks only when
-        the conversation is free, so it never talks over the caller.
-        """
+    async def run_agent(agent: agents.Agent, request: str) -> None:
         started = asyncio.get_running_loop().time()
-        while True:
-            await asyncio.sleep(PROGRESS_EVERY_S)
-            waited = int(asyncio.get_running_loop().time() - started)
-            try:
-                await live["session"].send_tool_partial_result(
-                    tool_id, {"status": f"{agent.name} is still working on it ({waited} s so far); "
-                                        "no answer yet. Briefly tell the caller you're still on it."},
-                    reply=True)
-            except Exception:  # noqa: BLE001 - an update is optional; the answer still arrives
-                logger.exception("[%s] progress update failed", provider)
-                return
 
-    async def run_tool(name: str, args: dict):
-        agent = by_tool.get(name)
-        if agent is None:
-            raise ToolError("that agent is not available")
-        request = str(args.get("request", ""))[:4000]
-        logger.info("[%s] -> %s: %s", provider, agent.name, request[:200])
-        ids = pending_jobs.get(name) or []
-        tool_id = ids.pop(0) if ids else None
-        posted = asyncio.create_task(keep_caller_posted(tool_id, agent)) if tool_id and "session" in live else None
-        started = asyncio.get_running_loop().time()
+        async def keep_caller_posted() -> None:
+            """Without updates the caller hears nothing between "I've asked" and the answer: on
+            2026-10-31 that was 45 s of dead air and the caller hung up. Only when the line is
+            free, so it never talks over the caller or another answer."""
+            while True:
+                await asyncio.sleep(PROGRESS_EVERY_S)
+                if call is not None and call.line_free():
+                    waited = int(asyncio.get_running_loop().time() - started)
+                    call.say(note(f"{agent.name} is still working on it ({waited} s so far); no answer "
+                                  "yet. Briefly tell the caller you're still on it."), retry=False)
+
+        posted = asyncio.create_task(keep_caller_posted())
         try:
             reply = await agents.ask(agent, request, agent_session)
         except asyncio.CancelledError:
             logger.info("[%s] call ended while %s was still working (%.0f s)", provider, agent.name,
                         asyncio.get_running_loop().time() - started)
             raise
-        except Exception:
-            logger.warning("[%s] %s failed after %.0f s", provider, agent.name,
-                           asyncio.get_running_loop().time() - started)
-            raise
+        except Exception:  # noqa: BLE001 - the details stay in our log, not the caller's ear
+            logger.exception("[%s] %s failed after %.0f s", provider, agent.name,
+                             asyncio.get_running_loop().time() - started)
+            if call is not None:
+                call.say(note(f"{agent.name} could not finish the request \"{request[:200]}\". "
+                              "Tell the caller plainly and offer to try again."))
+            return
         finally:
-            if posted:
-                posted.cancel()
+            posted.cancel()
         logger.info("[%s] <- %s (%.0f s): %s", provider, agent.name,
                     asyncio.get_running_loop().time() - started, reply[:300])
-        asyncio.create_task(make_sure_answer_is_spoken(agent, asyncio.get_running_loop().time()))
-        return {"reply": reply[:3000]}
+        if call is not None:
+            call.say(note(f"{agent.name} has answered the request \"{request[:200]}\": {reply[:3000]}\n"
+                          "Tell the caller what it found, briefly, in one or two spoken sentences."))
 
-    async def make_sure_answer_is_spoken(agent: agents.Agent, answered_at: float):
-        """Dialt normally reads a finished job out within a second. On a real call (2026-10-31) it
-        got the answer and then said nothing for 42 s until the caller hung up; if no turn starts
-        within ANSWER_GRACE_S of the answer, ask Dialt to reply now."""
-        await asyncio.sleep(ANSWER_GRACE_S)
-        if live.get("last_turn", 0) > answered_at or "session" not in live:
-            return
-        logger.warning("[%s] Dialt did not speak %s's answer within %.0f s; requesting a reply",
-                       provider, agent.name, ANSWER_GRACE_S)
-        try:
-            ack = await live["session"].request_reply(
-                instructions=f"{agent.name} has answered. Tell the caller what it found, briefly.")
-            logger.info("[%s] request_reply ack %s", provider, json.dumps(ack, default=str)[:200])
-        except Exception:  # noqa: BLE001 - best effort; the call goes on
-            logger.exception("[%s] request_reply failed", provider)
+    async def on_tool_call(tool_call_id: str, name: str, args: dict) -> str:
+        if name == END_CALL_TOOL:
+            logger.info("[%s] the voice ended the call", provider)
+            if call is not None:
+                call.end_after_reply()
+            # Not "say goodbye if you haven't": it already has, and said it twice (2026-12-22 test).
+            return "Hanging up now. Say nothing more."
+        agent = by_tool.get(name)
+        if agent is None:
+            return "That agent is not available."
+        request = str(args.get("request", ""))[:4000]
+        logger.info("[%s] -> %s: %s", provider, agent.name, request[:200])
+        job = asyncio.create_task(run_agent(agent, request))
+        jobs.add(job)
+        job.add_done_callback(jobs.discard)
+        return (f"Started: {agent.name} is working on it in the background. Tell the caller briefly "
+                "that you've asked, then keep talking. Its answer will arrive as a system note; "
+                "never guess it.")
 
-    async def on_connected(session):
-        live["session"] = session
-        live["sent"] = 0
-        send_audio = session.send_audio
-
-        async def counted_send_audio(chunk, **kw):  # diagnostics: frames actually handed to Dialt
-            live["sent"] += 1
-            return await send_audio(chunk, **kw)
-        session.send_audio = counted_send_audio
-
-    async def on_event(event):
-        d = event.data
-        if event.type in ("turn", "audio"):
-            greeting_started.set()
-        if event.type == "turn":
-            live["last_turn"] = asyncio.get_running_loop().time()
-        if event.type in ("ready", "reconnected"):
-            # Look a call up on Dialt's Sessions page or GET /v1/sessions/{uuid}: what the server
-            # heard and decided. Unchanged across resumes; new for a new dialogue.
-            uuid = d.get("session_uuid") or getattr(live.get("session"), "session_uuid", None)
-            live["session_uuid"] = uuid
-            logger.info("[%s] dialt session_uuid=%s (%s)", provider, uuid, event.type)
-        if event.type == "audio" and event.audio is not None:
-            track_playback(len(event.audio))
-        elif event.type == "interrupted" and d.get("response_id"):
-            playback["reported"].add(d["response_id"])  # the call engine reports this one itself
-        elif event.type == "canceled":
-            await report_cancelled_playback(d.get("response_id"))
-        if event.type == "conversation_item" and d.get("item", {}).get("kind") in ("tool_call", "tool_result"):
-            item = d["item"]  # confirms Dialt received the agent's answer (not otherwise visible)
-            logger.info("[%s] dialt %s %s", provider, item["kind"], json.dumps(item, default=str)[:200])
-        if event.type not in QUIET_EVENTS:
-            # One line per Dialt event (speech start/stop, turns, tools, interruptions), so a call
-            # that goes quiet can be explained: 2026-10-31 a caller's sentence was cut off and the
-            # line went silent for 22 s with nothing in the log to say why.
-            logger.info("[%s] dialt %.0fms %s %s", provider, event.t_ms, event.type,
-                        json.dumps(_loggable(d), default=str)[:240])
-        if event.type == "asr":
-            logger.info("[%s] CALLER: %s", provider, str(d.get("text", ""))[:200])
-        elif event.type == "conversation_item" and d.get("item", {}).get("role") == "assistant":
-            logger.info("[%s] VOICE: %s", provider, str(d["item"].get("text", ""))[:200])
-        elif event.type == "tool_call" and d.get("name") in by_tool:
-            tool_id = str(d["id"])  # detach the agent job so the caller can keep talking
-            pending_jobs.setdefault(d["name"], []).append(tool_id)
-            await live["session"].send_tool_deferred(tool_id, f"{session_id[:16]}-{tool_id}",
-                                                     status_label=f"Asking {by_tool[d['name']].name}")
-        elif event.type in ("error", "tool_job_delivery_failed"):
-            logger.warning("[%s] %s %s", provider, event.type, str(d)[:200])
-
-    # Audio Dialt sent for the reply now playing: on a Dialt-side cancel the call engine clears
-    # it from the phone line but, unlike on an interruption, tells Dialt nothing. Dialt's docs ask
-    # for playback_stopped after clearing buffered playback; the 18:01 hang (2026-10-31) began
-    # with such a cancel, so report it (one-shot per response, as the docs require).
-    playback: dict = {"response": None, "first": 0.0, "ms": 0.0, "reported": set()}
-
-    def track_playback(samples: int) -> None:
-        response = getattr(live.get("session"), "_output_response_id", None)
-        now = asyncio.get_running_loop().time()
-        if response != playback["response"]:
-            playback.update(response=response, first=now, ms=0.0)
-        playback["ms"] += samples * 1000 / TELEPHONY_SR
-
-    async def report_cancelled_playback(response_id: str | None) -> None:
-        response_id = response_id or playback["response"]
-        session = live.get("session")
-        if not response_id or session is None or response_id in playback["reported"]:
-            return
-        playback["reported"].add(response_id)
-        discarded = 0.0
-        if response_id == playback["response"]:  # sent in real time: what hasn't had time to play
-            played = (asyncio.get_running_loop().time() - playback["first"]) * 1000
-            discarded = max(0.0, playback["ms"] - played)
-        try:
-            await session.playback_stopped(response_id, round(discarded))
-            logger.info("[%s] reported playback_stopped for cancelled %s (~%.0f ms unplayed)",
-                        provider, response_id, discarded)
-        except Exception:  # noqa: BLE001 - diagnostic experiment; never break the call
-            logger.exception("[%s] playback_stopped report failed", provider)
-
-    async def call_timer():
+    async def call_timer() -> None:
         await asyncio.sleep(CONFIG.max_call_seconds)
         logger.info("[%s] max call length reached; ending call", provider)
-        end_call.set()
+        hooks.end_call.set()
 
     dump = None
     if DEBUG_AUDIO:
@@ -445,38 +307,46 @@ async def bridge_call(provider: str, socket, stream_id: str, call_id: str, setti
         dump_path = DEBUG_DIR / f"{provider}-{session_id[:16]}.ulaw"
         dump = open(os.open(dump_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb")
         logger.info("[%s] debug: raw caller payload -> %s (8 kHz mu-law)", provider, dump_path)
-    caller_audio = HoldCallerAudio(socket, greeting_started, dump, CallerCodec(provider))
+    codec = CallerCodec(provider)
 
-    async def audio_meter():
-        """Every 10 s: how much caller audio arrived. Distinguishes "Dialt stopped answering"
-        from "the caller's audio stopped arriving" (both look like silence in the transcript)."""
-        last, last_sent = 0, 0
+    def caller_filter(data: bytes) -> bytes:
+        if dump is not None:
+            dump.write(data)
+        return codec.to_mulaw(data)
+
+    hooks.caller_filter = caller_filter
+
+    async def audio_meter() -> None:
+        """Every 10 s: how much caller audio arrived and how much went to Trelis. Distinguishes
+        "the voice stopped answering" from "the caller's audio stopped arriving"."""
+        last_in = last_sent = 0
         while True:
             await asyncio.sleep(10)
-            sent = live.get("sent", 0)
-            logger.info("[%s] caller audio: %d frames in 10 s, %d sent to Dialt (session %s)", provider,
-                        caller_audio.frames - last, sent - last_sent,
-                        getattr(live.get("session"), "_state", "?"))
-            last, last_sent = caller_audio.frames, sent
+            if call is not None:
+                logger.info("[%s] caller audio: %d frames in 10 s, %d sent to Trelis", provider,
+                            call.frames_in - last_in, call.frames_sent - last_sent)
+                last_in, last_sent = call.frames_in, call.frames_sent
 
+    settings = CallSettings(
+        api_key=CONFIG.trelis_api_key, base_url=CONFIG.trelis_url, system_prompt=instructions(found),
+        greeting=greeting(found), voice=CONFIG.voice, language=CONFIG.language, tools=tool_manifest(found),
+        silence_nudge_s=CONFIG.silence_nudge_s, silence_end_s=CONFIG.silence_end_s)
     timer = asyncio.create_task(call_timer())
     meter = asyncio.create_task(audio_meter())
     ACTIVE_CALLS.add(session_id)
     try:
-        mode = DialtMode(instructions=instructions(found), voice=CONFIG.voice, greeting=greeting(found),
-                         end_call=True, tools=tool_manifest(found) or None,
-                         silence_nudge_s=CONFIG.silence_nudge_s, silence_end_s=CONFIG.silence_end_s)
-        await run_call_bridge(caller_audio, stream_id, session_id[:64],
-                              settings=settings, mode=mode,
-                              hooks=BridgeHooks(execute_tool=run_tool, on_connected=on_connected,
-                                                on_event=on_event, end_call=end_call))
+        call = VoiceCall(provider, line, settings, hooks)
+        await call.run()
     finally:
         timer.cancel()
         meter.cancel()
+        for job in list(jobs):
+            job.cancel()
         ACTIVE_CALLS.discard(session_id)
         if dump is not None:
             dump.close()
-        logger.info("[%s] call ended; dialt session_uuid=%s", provider, live.get("session_uuid"))
+        logger.info("[%s] call ended; trelis request_id=%s cost=$%s", provider,
+                    call.request_id if call else None, call.cost_usd if call else None)
 
 
 app = FastAPI(title="Agent voice bridge")
@@ -489,14 +359,8 @@ async def health() -> dict:
 
 # --- Telnyx: Call Control + bidirectional media streaming --------------------------------------
 
-@dataclass(frozen=True)
-class TelnyxSettings:
-    dialt_api_key: str
-    dialt_url: str
-
-
 async def telnyx_command(call_id: str, action: str, **params) -> None:
-    command_id = str(uuid5(NAMESPACE_URL, f"dialt:{call_id}:{action}"))  # dedupes webhook retries
+    command_id = str(uuid5(NAMESPACE_URL, f"agent-voice:{call_id}:{action}"))  # dedupes webhook retries
     async with httpx.AsyncClient(timeout=10) as client:
         r = await client.post(f"https://api.telnyx.com/v2/calls/{quote(call_id, safe='')}/actions/{action}",
                               headers={"Authorization": f"Bearer {_env('TELNYX_API_KEY')}"},
@@ -533,7 +397,7 @@ async def telnyx_voice(request: Request) -> Response:
                 await telnyx_command(payload["call_control_id"], "answer", **telnyx_stream_params())
         elif event["event_type"] == "call.answered" and payload.get("direction") != "incoming":
             # Outbound (agent-voice-ring): start the media stream only now. Streaming from the
-            # dial itself connects Dialt while the phone is still ringing, so the greeting is
+            # dial itself connects the voice while the phone is still ringing, so the greeting is
             # spoken into the ring and the person answering never hears it (2026-10-22 call).
             await telnyx_command(payload["call_control_id"], "streaming_start", **telnyx_stream_params())
         elif event["event_type"] == "streaming.failed":
@@ -582,8 +446,7 @@ async def telnyx_media(websocket: WebSocket) -> None:
             stream_id, call_id, media_format = await telnyx_stream_start(websocket)
         if media_format != {"encoding": "PCMU", "sample_rate": 8000, "channels": 1}:
             raise ValueError("Telnyx stream requires mono PCMU at 8000 Hz")
-        await bridge_call("telnyx", TelnyxMediaSocket(websocket), stream_id, call_id,
-                          TelnyxSettings(CONFIG.dialt_api_key, CONFIG.dialt_url))
+        await bridge_call("telnyx", PhoneLine(websocket, "telnyx", stream_id), call_id)
     except (WebSocketDisconnect, ConnectionError):
         pass
     except Exception:
@@ -602,13 +465,8 @@ async def telnyx_media(websocket: WebSocket) -> None:
 
 # --- Twilio: TwiML <Connect><Stream> + Media Streams -------------------------------------------
 
-def twilio_settings() -> TwilioBridgeSettings:
-    return TwilioBridgeSettings(dialt_api_key=CONFIG.dialt_api_key, twilio_auth_token=_env("TWILIO_AUTH_TOKEN"),
-                                public_base_url=CONFIG.public_base_url, dialt_url=CONFIG.dialt_url)
-
-
 def twilio_twiml() -> str:
-    return connect_stream_twiml(twilio_settings(), media_path="/twilio/media", status_path="/twilio/stream-status")
+    return connect_stream_twiml(CONFIG.ws_url("/twilio/media"), CONFIG.http_url("/twilio/stream-status"))
 
 
 async def _twilio_form(request: Request, path: str) -> dict:
@@ -653,7 +511,7 @@ async def twilio_media(websocket: WebSocket) -> None:
     try:
         start = await twilio_stream_start(websocket)
         stream_sid = str(start["streamSid"])
-        await bridge_call("twilio", websocket, stream_sid, str(start.get("callSid") or stream_sid), twilio_settings())
+        await bridge_call("twilio", PhoneLine(websocket, "twilio", stream_sid), str(start.get("callSid") or stream_sid))
     except (WebSocketDisconnect, ConnectionError):
         pass
     except Exception:
