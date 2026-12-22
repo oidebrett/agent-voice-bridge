@@ -7,6 +7,7 @@ On Telnyx starter accounts and Twilio trial accounts the destination must be a v
 
 from __future__ import annotations
 
+import base64
 import os
 import sys
 
@@ -31,7 +32,9 @@ def ring(to: str) -> None:
                        json={"connection_id": os.environ["TELNYX_CONNECTION_ID"], "to": to, "from": number,
                              # No stream here: the bridge starts it on call.answered, so the
                              # greeting isn't spoken while the phone is still ringing.
-                             "webhook_url": base + "/telnyx/voice"})
+                             "webhook_url": base + "/telnyx/voice",
+                             # Tells the bridge this is its own outbound call (bridge.RING_CLIENT_STATE).
+                             "client_state": base64.b64encode(b"agent-voice-ring").decode()})
     if r.status_code >= 300:
         raise SystemExit(f"ring failed ({r.status_code}): {r.text[:400]}")
     print(f"ringing {to} from {number}")

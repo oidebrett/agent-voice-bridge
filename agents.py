@@ -46,7 +46,7 @@ OCE_GATEWAY_CONTAINER = os.environ.get("OCE_GATEWAY_CONTAINER", "gateway")
 
 @dataclass(frozen=True)
 class Agent:
-    tool: str                 # Dialt tool name, e.g. ask_ivos_openclaw
+    tool: str                 # voice tool name, e.g. ask_ivos_openclaw
     name: str                 # what the caller says / hears
     kind: str                 # openclaw | hermes
     sandbox: str | None       # AgentGateway sandbox; None elsewhere
@@ -134,7 +134,7 @@ async def _oce_agents() -> list[Agent]:
 
 
 def _unique(agents: list[Agent]) -> list[Agent]:
-    """Dialt tool names must be unique; two agents can sanitise to the same name."""
+    """Tool names must be unique; two agents can sanitise to the same name."""
     seen: set[str] = set()
     out = []
     for a in agents:
