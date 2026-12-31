@@ -8,7 +8,8 @@ User guide: [SETUP-GUIDE.md](SETUP-GUIDE.md). Plan and decisions:
 
 ```
 Phone ⇄ Telnyx | Twilio ──webhook + media stream──▶ bridge.py (host, /opt/agent-voice)
-                                                       ├─ outbound wss ─▶ Trelis voice agent (api.trelis.com)
+                                                       ├─ outbound wss ─▶ Trelis voice agent (api.trelis.com),
+                                                       │                  or your own voice server
                                                        └─ CLI ─▶ OpenClaw / Hermes (sandboxed or standalone)
 ```
 
@@ -48,6 +49,11 @@ Phone ⇄ Telnyx | Twilio ──webhook + media stream──▶ bridge.py (host,
 - **Voice:** `TRELIS_VOICE` = aoife (default), conor, claire, hannah, oliver, maya, ethan or arjun.
 - **Limits of the Trelis preview** (2026-12-22): English only; limited capacity (a full service
   fails the call at start, `backend_unavailable`); a dropped Trelis connection ends the call.
+- **Known problem on Trelis** (2026-12-31, open): now and then the voice says "I've asked <agent>"
+  without calling the tool, so no answer comes (2 of 13 short simulated calls, on old and new code
+  alike). Asking again works. The local engine can't do this: the bridge says those words itself.
+- **One number, one box:** the installer points the number at the box it runs on, so the last install
+  wins. If calls just ring, check the webhook URL on the Telnyx app (or the Twilio number) first.
 
 ## Local voice engine (experimental)
 
@@ -66,7 +72,12 @@ On an Apple Silicon Mac, from a speech-to-speech checkout with its `.venv` insta
 Then set `VOICE_ENGINE=local` and, if the server is elsewhere, `VOICE_LOCAL_URL`
 (default `ws://127.0.0.1:8765/v1/realtime`). `TRELIS_API_KEY` is not needed.
 
-- **Keep it private.** The voice server has no login: loopback, private network or tunnel only.
+- **Keep it private.** The voice server has no login: loopback, private network or tunnel only. From a
+  Mac to a remote bridge, `ssh -N -R 127.0.0.1:8765:127.0.0.1:8765 <user>@<bridge host>` makes the
+  default `VOICE_LOCAL_URL` work there. Calls fail while the Mac sleeps (`caffeinate -i`).
+- **Tried on** (2026-12-31): an M4 Mac with 24 GB behind such a tunnel, one real Telnyx call to an Open
+  Agents Enterprise Hermes agent. Greeting after about 3 s, "I've asked" after about 4 s (8-9 s for
+  the first request). It mishears agent names on a phone line, though it still picked the right one.
 - **One call at a time** per server pipeline (`num_pipelines`); `VOICE_MAX_CALLS` defaults to 1 here.
 - **Don't use speech-to-speech's built-in `mlx-lm` runner.** It re-reads the whole prompt for every
   reply, and with Qwen3.5-4B its text-based tool calls are unreliable (2026-12-31: it called the
