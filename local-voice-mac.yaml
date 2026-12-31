@@ -1,0 +1,18 @@
+# Voice server for VOICE_ENGINE=local on an Apple Silicon Mac (see README.md, "Local voice engine").
+# The language model runs in mlx_lm.server on port 8081, which caches the prompt between replies.
+schema_version: 1
+blocks:
+  vad: {kind: vad, backend: silero}
+  stt: {kind: stt, backend: parakeet-tdt}
+  llm:
+    kind: llm
+    backend: chat-completions
+    settings:
+      model_name: mlx-community/Qwen3.5-4B-4bit
+      responses_api_base_url: http://127.0.0.1:8081/v1
+      responses_api_api_key: local
+  tts: {kind: tts, backend: qwen3}
+pipelines:
+  phone:
+    options: {mac_optimal_settings: true}
+    stages: {vad: vad, stt: stt, llm: llm, tts: tts}

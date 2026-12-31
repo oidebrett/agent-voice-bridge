@@ -8,10 +8,12 @@
 #   VOICE_PROVIDER      telnyx | twilio
 #   VOICE_PUBLIC_HOST   the box's existing public hostname (voice uses /telnyx/* or /twilio/* on it)
 #   VOICE_PHONE_NUMBER  E.164, e.g. +35319646444 (must be on the provider account)
-#   TRELIS_API_KEY      console.trelis.com (the voice agent)
+#   TRELIS_API_KEY      console.trelis.com (the voice agent; not needed with VOICE_ENGINE=local)
 #   TELNYX_API_KEY                              (provider=telnyx)
 #   TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN      (provider=twilio)
 # Optional:
+#   VOICE_ENGINE (trelis, or local = your own voice server), VOICE_LOCAL_URL (its Realtime websocket,
+#   default ws://127.0.0.1:8765/v1/realtime; it has no login, so private network or tunnel only),
 #   TRELIS_VOICE (aoife, conor, claire, hannah, oliver, maya, ethan, arjun), VOICE_GREETING, VOICE_ALLOWED_CALLERS (comma-separated E.164; blank = anyone may call),
 #   VOICE_AGENT_NAME (standalone boxes), VOICE_MAX_CALLS, VOICE_MAX_CALL_SECONDS,
 #   VOICE_SILENCE_NUDGE_SECONDS (8), VOICE_SILENCE_END_SECONDS (30),
@@ -31,7 +33,12 @@ DIR=${VOICE_DIR:-/opt/agent-voice}
 SERVICE=${VOICE_SERVICE:-systemd}
 case "$SERVICE" in systemd|none) ;; *) echo "agent-voice: bad VOICE_SERVICE $SERVICE (systemd|none)" >&2; exit 1 ;; esac
 need() { [ -n "${!1:-}" ] || { echo "agent-voice: $1 is required" >&2; exit 1; }; }
-for v in VOICE_MODE VOICE_PROVIDER VOICE_PUBLIC_HOST VOICE_PHONE_NUMBER TRELIS_API_KEY; do need "$v"; done
+for v in VOICE_MODE VOICE_PROVIDER VOICE_PUBLIC_HOST VOICE_PHONE_NUMBER; do need "$v"; done
+case "${VOICE_ENGINE:-trelis}" in
+  trelis) need TRELIS_API_KEY ;;
+  local) ;;
+  *) echo "agent-voice: bad VOICE_ENGINE $VOICE_ENGINE (trelis|local)" >&2; exit 1 ;;
+esac
 for m in ${VOICE_MODE//,/ }; do
   case "$m" in agentgateway|openclaw|hermes|oce) ;; *) echo "agent-voice: bad VOICE_MODE $VOICE_MODE" >&2; exit 1 ;; esac
 done
@@ -55,7 +62,7 @@ if [ -z "$SRC" ]; then
   git -C "$DIR/src" checkout --quiet FETCH_HEAD
   SRC=$DIR/src
 fi
-for f in bridge.py voice_engine.py telephony.py agents.py provision.py ring.py envfile.py instructions.md requirements.txt ensure-route.sh; do
+for f in bridge.py voice_engine.py local_engine.py telephony.py agents.py provision.py ring.py envfile.py instructions.md instructions.local.md requirements.txt ensure-route.sh; do
   install -m 600 "$SRC/$f" "$DIR/app/$f"
 done
 chmod 700 "$DIR/app/ensure-route.sh"
@@ -76,7 +83,9 @@ umask 077
   echo "PUBLIC_BASE_URL=https://$VOICE_PUBLIC_HOST"
   echo "VOICE_PHONE_NUMBER=${VOICE_PHONE_NUMBER// /}"
   echo "VOICE_PORT=${VOICE_PORT:-8095}"
-  echo "TRELIS_API_KEY=$TRELIS_API_KEY"
+  [ -z "${VOICE_ENGINE:-}" ] || echo "VOICE_ENGINE=$VOICE_ENGINE"
+  [ -z "${VOICE_LOCAL_URL:-}" ] || echo "VOICE_LOCAL_URL=$VOICE_LOCAL_URL"
+  [ -z "${TRELIS_API_KEY:-}" ] || echo "TRELIS_API_KEY=$TRELIS_API_KEY"
   [ -z "${TRELIS_VOICE:-}" ] || echo "TRELIS_VOICE=$TRELIS_VOICE"
   if [ "$VOICE_PROVIDER" = telnyx ]; then
     echo "TELNYX_API_KEY=$TELNYX_API_KEY"

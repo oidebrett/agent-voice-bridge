@@ -1,6 +1,7 @@
-"""Agent voice bridge: phone calls (Telnyx or Twilio) -> Trelis voice agent -> OpenClaw / Hermes.
+"""Agent voice bridge: phone calls (Telnyx or Twilio) -> voice engine -> OpenClaw / Hermes.
 
-The Trelis cascaded voice agent holds the conversation (voice_engine.py); this file is the host:
+The voice engine holds the conversation: the Trelis cascaded voice agent (voice_engine.py) or, with
+VOICE_ENGINE=local, a self-hosted voice server (local_engine.py). This file is the host:
 provider webhooks and media streams, which agents a call can reach, and what their tools do. A
 provider is enabled when its credentials are in the environment (/opt/agent-voice/.env).
 
@@ -33,12 +34,20 @@ from telephony import (
     PhoneLine, connect_stream_twiml, decode_mulaw, encode_mulaw, telnyx_signature_is_valid,
     telnyx_stream_start, twilio_signature_is_valid, twilio_stream_start,
 )
+from local_engine import LocalVoiceCall
 from voice_engine import CallHooks, CallSettings, VoiceCall
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("agent_voice")
 
-DEFAULT_INSTRUCTIONS = (Path(__file__).parent / "instructions.md").read_text().strip()
+# trelis | local. Each has its own prompt: small local models copy "I've asked Jynx." from the Trelis
+# one without calling the tool (2026-12-31, Qwen3.5-4B: 0 of 6 requests reached an agent).
+ENGINE = os.environ.get("VOICE_ENGINE", "").strip().lower() or "trelis"
+if ENGINE not in ("trelis", "local"):
+    raise RuntimeError(f"VOICE_ENGINE={ENGINE} is not trelis or local")
+DEFAULT_LOCAL_URL = "ws://127.0.0.1:8765/v1/realtime"
+DEFAULT_INSTRUCTIONS = (Path(__file__).parent / (
+    "instructions.local.md" if ENGINE == "local" else "instructions.md")).read_text().strip()
 # The opener, set and reset from the hostmyagents dashboard (over SSH). Read on every call, so a
 # change needs no restart and never drops a call in progress. Absent or empty = the default.
 GREETING_FILE = Path(os.environ.get("VOICE_GREETING_FILE",
@@ -57,6 +66,7 @@ def _env(name: str, default: str = "") -> str:
 class Config:
     trelis_api_key: str
     trelis_url: str
+    local_url: str                # VOICE_ENGINE=local: the voice server's Realtime websocket
     public_base_url: str
     voice: str | None
     language: str
@@ -79,7 +89,11 @@ def load_config() -> Config:
     parsed = urlsplit(base)
     if parsed.scheme != "https" or not parsed.hostname or parsed.path or parsed.query:
         raise RuntimeError("PUBLIC_BASE_URL must be an HTTPS origin, e.g. https://agents.example.com")
-    if not _env("TRELIS_API_KEY"):
+    local_url = _env("VOICE_LOCAL_URL") or DEFAULT_LOCAL_URL
+    if ENGINE == "local":
+        if urlsplit(local_url).scheme not in ("ws", "wss") or not urlsplit(local_url).hostname:
+            raise RuntimeError("VOICE_LOCAL_URL must be a ws:// or wss:// URL, e.g. " + DEFAULT_LOCAL_URL)
+    elif not _env("TRELIS_API_KEY"):
         raise RuntimeError("TRELIS_API_KEY is required (console.trelis.com)")
     voice = _env("TRELIS_VOICE").lower() or None
     if voice and voice not in TRELIS_VOICES:
@@ -87,9 +101,11 @@ def load_config() -> Config:
         voice = None
     callers = frozenset(n.strip().replace(" ", "") for n in _env("VOICE_ALLOWED_CALLERS").split(",") if n.strip())
     return Config(trelis_api_key=_env("TRELIS_API_KEY"), trelis_url=_env("TRELIS_URL") or "https://api.trelis.com",
+                  local_url=local_url,
                   public_base_url=base, voice=voice, language=_env("VOICE_LANGUAGE") or "en",
                   greeting=_env("VOICE_GREETING") or None, allowed_callers=callers,
-                  max_calls=int(_env("VOICE_MAX_CALLS", "3")),
+                  # A local server takes one call per pipeline, and starts with one.
+                  max_calls=int(_env("VOICE_MAX_CALLS", "1" if ENGINE == "local" else "3")),
                   max_call_seconds=int(_env("VOICE_MAX_CALL_SECONDS", "1200")),
                   silence_nudge_s=float(_env("VOICE_SILENCE_NUDGE_SECONDS", "8")),
                   silence_end_s=float(_env("VOICE_SILENCE_END_SECONDS", "30")))
@@ -102,7 +118,7 @@ if not (TELNYX_ON or TWILIO_ON):
     raise RuntimeError("configure a phone provider: TELNYX_API_KEY + TELNYX_PUBLIC_KEY, or TWILIO_AUTH_TOKEN")
 if TELNYX_ON:
     Ed25519PublicKey.from_public_bytes(base64.b64decode(_env("TELNYX_PUBLIC_KEY"), validate=True))
-logger.info("providers: telnyx=%s twilio=%s mode=%s allowlist=%s", TELNYX_ON, TWILIO_ON, agents.MODE,
+logger.info("engine=%s providers: telnyx=%s twilio=%s mode=%s allowlist=%s", ENGINE, TELNYX_ON, TWILIO_ON, agents.MODE,
             "on" if CONFIG.allowed_callers else "off (anyone may call)")
 
 ACTIVE_CALLS: set[str] = set()
@@ -316,25 +332,26 @@ async def bridge_call(provider: str, line: PhoneLine, call_id: str) -> None:
     hooks.caller_filter = caller_filter
 
     async def audio_meter() -> None:
-        """Every 10 s: how much caller audio arrived and how much went to Trelis. Distinguishes
+        """Every 10 s: how much caller audio arrived and how much went to the voice engine. Distinguishes
         "the voice stopped answering" from "the caller's audio stopped arriving"."""
         last_in = last_sent = 0
         while True:
             await asyncio.sleep(10)
             if call is not None:
-                logger.info("[%s] caller audio: %d frames in 10 s, %d sent to Trelis", provider,
+                logger.info("[%s] caller audio: %d frames in 10 s, %d sent to the voice", provider,
                             call.frames_in - last_in, call.frames_sent - last_sent)
                 last_in, last_sent = call.frames_in, call.frames_sent
 
     settings = CallSettings(
-        api_key=CONFIG.trelis_api_key, base_url=CONFIG.trelis_url, system_prompt=instructions(found),
+        api_key=CONFIG.trelis_api_key, base_url=CONFIG.local_url if ENGINE == "local" else CONFIG.trelis_url,
+        tool_acks={a.tool: f"I've asked {a.name}." for a in found}, system_prompt=instructions(found),
         greeting=greeting(found), voice=CONFIG.voice, language=CONFIG.language, tools=tool_manifest(found),
         silence_nudge_s=CONFIG.silence_nudge_s, silence_end_s=CONFIG.silence_end_s)
     timer = asyncio.create_task(call_timer())
     meter = asyncio.create_task(audio_meter())
     ACTIVE_CALLS.add(session_id)
     try:
-        call = VoiceCall(provider, line, settings, hooks)
+        call = (LocalVoiceCall if ENGINE == "local" else VoiceCall)(provider, line, settings, hooks)
         await call.run()
     finally:
         timer.cancel()
@@ -344,7 +361,7 @@ async def bridge_call(provider: str, line: PhoneLine, call_id: str) -> None:
         ACTIVE_CALLS.discard(session_id)
         if dump is not None:
             dump.close()
-        logger.info("[%s] call ended; trelis request_id=%s cost=$%s", provider,
+        logger.info("[%s] call ended; %s request_id=%s cost=$%s", provider, ENGINE,
                     call.request_id if call else None, call.cost_usd if call else None)
 
 
@@ -353,7 +370,7 @@ app = FastAPI(title="Agent voice bridge")
 
 @app.get("/healthz")
 async def health() -> dict:
-    return {"status": "ok", "telnyx": TELNYX_ON, "twilio": TWILIO_ON, "active_calls": len(ACTIVE_CALLS)}
+    return {"status": "ok", "engine": ENGINE, "telnyx": TELNYX_ON, "twilio": TWILIO_ON, "active_calls": len(ACTIVE_CALLS)}
 
 
 # --- Telnyx: Call Control + bidirectional media streaming --------------------------------------

@@ -87,8 +87,14 @@ assert.match(instructions, /never announce that the call has ended/)
 // Long agent jobs: the caller hears periodic updates, and the log says how long the agent took.
 assert.match(bridge, /async def keep_caller_posted\(\)[\s\S]{0,600}call\.line_free\(\)/, 'agent jobs must post spoken progress, only when the line is free')
 assert.match(bridge, /call ended while %s was still working/)
-// Each call's Trelis request id and cost are logged (the way to ask Trelis about a call).
-assert.match(engine, /trelis session request_id=%s/)
+// Each call's engine and request id and cost are logged (the way to ask Trelis about a call).
+assert.match(engine, /%s session request_id=%s/)
+// VOICE_ENGINE=local: a self-hosted voice server; Trelis stays the default and keeps its own prompt.
+const local = read('local_engine.py')
+assert.match(bridge, /os\.environ\.get\("VOICE_ENGINE", ""\)\.strip\(\)\.lower\(\) or "trelis"/)
+assert.match(bridge, /"instructions\.local\.md" if ENGINE == "local" else "instructions\.md"/)
+assert.doesNotMatch(read('instructions.local.md'), /I've asked/, 'small local models copy that phrase instead of calling the tool')
+assert.match(local, /if ack and content\.startswith\("Started:"\):/, 'the caller hears "I\'ve asked X" only once the agent was started')
 // Audio diagnostics are opt-in, root-only, and never on by default.
 assert.match(bridge, /DEBUG_AUDIO = os\.environ\.get\("VOICE_DEBUG_AUDIO", ""\)/)
 assert.match(bridge, /os\.O_CREAT \| os\.O_TRUNC, 0o600/)
@@ -106,7 +112,7 @@ assert.match(bridge, /os\.environ\.get\("VOICE_DIR", "\/opt\/agent-voice"\), "gr
 assert.match(bridge, /def greeting\(found[^)]*\)[^\n]*\n(?:\s*#.*\n)*\s*if custom := custom_greeting\(\)/, 'greeting must be read on every call')
 
 // The installer ships every module the bridge imports.
-for (const f of ['bridge.py', 'voice_engine.py', 'telephony.py', 'agents.py']) assert.ok(install.includes(f), `install.sh must install ${f}`)
+for (const f of ['bridge.py', 'voice_engine.py', 'local_engine.py', 'instructions.local.md', 'telephony.py', 'agents.py']) assert.ok(install.includes(f), `install.sh must install ${f}`)
 // A reinstall must restart the bridge, or the old code keeps answering calls.
 assert.match(install, /systemctl restart agent-voice\n/, 'install.sh must restart agent-voice so a reinstall takes effect')
 
@@ -136,7 +142,7 @@ assert.match(reqs, /python-multipart==/, 'Twilio form webhooks need python-multi
 
 // Python sources at least compile (skipped where python3 is missing).
 const py = spawnSync('python3', ['-c', 'import ast,sys\nfor f in sys.argv[1:]: ast.parse(open(f).read(), f)',
-  ...['bridge.py', 'voice_engine.py', 'telephony.py', 'agents.py', 'provision.py', 'ring.py', 'envfile.py'].map((f) => new URL(`../${f}`, import.meta.url).pathname)])
+  ...['bridge.py', 'voice_engine.py', 'local_engine.py', 'telephony.py', 'agents.py', 'provision.py', 'ring.py', 'envfile.py'].map((f) => new URL(`../${f}`, import.meta.url).pathname)])
 if (!py.error) assert.equal(py.status, 0, `python syntax: ${py.stderr}`)
 const sh = spawnSync('bash', ['-n', new URL('../install.sh', import.meta.url).pathname])
 if (!sh.error) assert.equal(sh.status, 0, `install.sh syntax: ${sh.stderr}`)
