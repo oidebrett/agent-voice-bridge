@@ -133,7 +133,7 @@ def caller_allowed(number: str | None) -> bool:
 def tool_manifest(found: list[agents.Agent]) -> list[dict]:
     tools = [{"type": "function", "function": {
         "name": a.tool,
-        "description": f"Send a task or question to the caller's {a.kind.capitalize()} agent '{a.name}'. "
+        "description": f"Send a task or question to the caller's {a.kind.capitalize()} agent '{a.spoken}'. "
                        "It can browse, use tools and take minutes, so it runs in the background: this "
                        "returns at once, and the answer arrives later as a system note.",
         "parameters": {"type": "object", "required": ["request"], "properties": {
@@ -153,7 +153,7 @@ def instructions(found: list[agents.Agent]) -> str:
         roster = "No agents are reachable right now: apologise and suggest calling back later."
     else:
         roster = "The caller's agents (use the matching tool):\n" + "\n".join(
-            f"- {a.name} ({a.kind.capitalize()}): {a.tool}" for a in found)
+            f"- {a.spoken} ({a.kind.capitalize()}): {a.tool}" for a in found)
         if len(found) > 1:
             roster += ("\nIf it is not clear which agent the caller wants, ask them to choose. "
                        "They may switch agents at any time during the call.")
@@ -168,14 +168,19 @@ def custom_greeting() -> str | None:
     return (text or CONFIG.greeting or "")[:GREETING_MAX_CHARS] or None
 
 
+MAX_NAMES_IN_GREETING = 4   # six names took 6 s to read out (2026-12-31)
+
+
 def greeting(found: list[agents.Agent]) -> str:
     if custom := custom_greeting():
         return custom
+    if len(found) > MAX_NAMES_IN_GREETING:
+        return "Hi, you've reached your agents. Which one would you like? If you're not sure, ask me who's here."
     if len(found) > 1:
-        names = ", ".join(a.name for a in found[:-1]) + f" or {found[-1].name}"
+        names = ", ".join(a.spoken for a in found[:-1]) + f" or {found[-1].spoken}"
         return f"Hi, you've reached your agents. Would you like {names}?"
     if found:
-        return f"Hi, you're through to {found[0].name}. What can I do for you?"
+        return f"Hi, you're through to {found[0].spoken}. What can I do for you?"
     return "Hi. Sorry, none of your agents are available right now."
 
 
@@ -268,7 +273,7 @@ async def bridge_call(provider: str, line: PhoneLine, call_id: str) -> None:
                 await asyncio.sleep(PROGRESS_EVERY_S)
                 if call is not None and call.line_free():
                     waited = int(asyncio.get_running_loop().time() - started)
-                    call.say(note(f"{agent.name} is still working on it ({waited} s so far); no answer "
+                    call.say(note(f"{agent.spoken} is still working on it ({waited} s so far); no answer "
                                   "yet. Tell the caller in under ten words that it's still working."),
                              retry=False)
 
@@ -283,7 +288,7 @@ async def bridge_call(provider: str, line: PhoneLine, call_id: str) -> None:
             logger.exception("[%s] %s failed after %.0f s", provider, agent.name,
                              asyncio.get_running_loop().time() - started)
             if call is not None:
-                call.say(note(f"{agent.name} could not finish the request \"{request[:200]}\". "
+                call.say(note(f"{agent.spoken} could not finish the request \"{request[:200]}\". "
                               "Tell the caller plainly and offer to try again."))
             return
         finally:
@@ -291,7 +296,7 @@ async def bridge_call(provider: str, line: PhoneLine, call_id: str) -> None:
         logger.info("[%s] <- %s (%.0f s): %s", provider, agent.name,
                     asyncio.get_running_loop().time() - started, reply[:300])
         if call is not None:
-            call.say(note(f"{agent.name} has answered the request \"{request[:200]}\": {reply[:3000]}\n"
+            call.say(note(f"{agent.spoken} has answered the request \"{request[:200]}\": {reply[:3000]}\n"
                           "Tell the caller what it found in one or two spoken sentences. Leave out "
                           "hashes, IDs, URLs and other codes unless the caller asked for them."))
 
@@ -303,11 +308,14 @@ async def bridge_call(provider: str, line: PhoneLine, call_id: str) -> None:
         if agent is None:
             return "That agent is not available."
         request = str(args.get("request", ""))[:4000]
+        if call is not None and (doubt := call.doubt_request(request, agent.spoken)):
+            logger.info("[%s] not sent to %s, the caller didn't say it: %s", provider, agent.name, request[:200])
+            return doubt
         logger.info("[%s] -> %s: %s", provider, agent.name, request[:200])
         job = asyncio.create_task(run_agent(agent, request))
         jobs.add(job)
         job.add_done_callback(jobs.discard)
-        return (f"Started: {agent.name} is working on it in the background. Tell the caller in a few "
+        return (f"Started: {agent.spoken} is working on it in the background. Tell the caller in a few "
                 "words that you've asked, then wait. Its answer will arrive as a system note; never "
                 "guess it.")
 
@@ -344,7 +352,7 @@ async def bridge_call(provider: str, line: PhoneLine, call_id: str) -> None:
 
     settings = CallSettings(
         api_key=CONFIG.trelis_api_key, base_url=CONFIG.local_url if ENGINE == "local" else CONFIG.trelis_url,
-        tool_acks={a.tool: f"I've asked {a.name}." for a in found}, system_prompt=instructions(found),
+        tool_acks={a.tool: f"I've asked {a.spoken}." for a in found}, system_prompt=instructions(found),
         greeting=greeting(found), voice=CONFIG.voice, language=CONFIG.language, tools=tool_manifest(found),
         silence_nudge_s=CONFIG.silence_nudge_s, silence_end_s=CONFIG.silence_end_s)
     timer = asyncio.create_task(call_timer())

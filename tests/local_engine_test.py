@@ -239,6 +239,32 @@ class LocalEngineTest(unittest.IsolatedAsyncioTestCase):
         await self.server.tool("end_call")
         await asyncio.wait_for(self.running, 6)
 
+    async def test_made_up_request_is_doubted_until_the_caller_speaks(self):
+        await self.start()
+        ask = lambda request: self.call.doubt_request(request, "Hermes Front")  # noqa: E731
+        async def hear(text):
+            await self.server.caller(text)
+            await self.until(lambda: self.call._last_caller_said == text)
+        await hear("Her may's front. Her maze front.")       # the real call of 2026-12-31
+        self.assertIn("What should I ask Hermes Front?", ask("Please help me with my task."))
+        self.assertIsNotNone(ask("Please help me."))          # the same turn: still not sent
+        await hear("Quelle heure est-il ?")                   # sent in other words: only one question
+        self.assertIsNone(ask("What time is it?"))
+        await hear("Could you ask her move front what version is running?")
+        self.assertIsNone(ask("What version is currently running?"))
+
+    async def test_real_requests_are_not_doubted(self):
+        for turn, request in (("Ask Hermes what seven times six is please now.", "Calculate 7 x 6"),
+                              ("Hermes, restart the staging server.", "Restart staging"),
+                              ("Hermes, what can you do?", "What can you do?"),
+                              ("Hermes, any news?", "Check the latest news."),
+                              ("Is my website up?", "Check whether the website is up.")):
+            self.assertFalse(local_engine._invented(request, turn, turn, "Hermes"), (turn, request))
+        for turn, request in (("Hermes Front.", "What is your status?"), ("Hermes Front.", "Hermes Front"),
+                              ("Can I talk to Open Claw Front?", "Can I talk to Open Claw Front?")):
+            agent = "OpenClaw Front" if "Claw" in turn else "Hermes Front"
+            self.assertTrue(local_engine._invented(request, turn, turn, agent), (turn, request))
+
     async def test_farewells(self):
         for text in ("Okay, goodbye.", "Bye!", "Please hang up now.", "That's all, thanks.", "Talk to you later."):
             self.assertRegex(text, local_engine.FAREWELL)

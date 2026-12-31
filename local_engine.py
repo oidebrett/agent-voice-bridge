@@ -56,6 +56,21 @@ MAX_CLIPS = 64
 CLIPS: OrderedDict[tuple[str, str], bytes] = OrderedDict()   # (server, text) -> PCM16 at SERVER_SR
 
 
+# A caller who said only an agent's name had "Please help me with my task." sent to it (2026-12-31).
+# After a turn this short, a request must share a word that means something with the caller's words.
+SHORT_TURN_WORDS = 8
+FILLER = frozenset("a an and at can connect could d do for from get i in is it like me my of on or please put speak "
+                   "talk tell that the this through to use want with would you your".split())
+
+
+def _invented(request: str, turn: str, heard: str, agent: str) -> bool:
+    if len(_words(turn)) > SHORT_TURN_WORDS:
+        return False
+    stems = lambda text: {w[:4] for w in _words(text) if w not in FILLER}  # noqa: E731
+    asked = stems(request) - stems(agent) - stems(re.sub("(?=[A-Z])", " ", agent))   # OpenClaw, Open Claw
+    return not asked & stems(heard)
+
+
 def _words(text: str) -> list[str]:
     return re.findall(r"\w+", text.lower())
 
@@ -345,6 +360,24 @@ class LocalVoiceCall(VoiceCall):
 
     def _caller_talking(self) -> bool:
         return self._session is not None and self._session.caller_turn()
+
+    _heard = ""            # everything the caller has said
+    _request_doubted = ""  # _heard when a request was last doubted
+
+    def _log_caller(self) -> None:
+        if said := self._caller_text.strip():
+            self._heard += " " + said
+        super()._log_caller()
+
+    def doubt_request(self, request: str, agent: str) -> str | None:
+        """A request with nothing of the caller's in it: have the voice ask what they want. Once they
+        have spoken again the next one is sent, so a paraphrase or translation can't be stuck."""
+        spoken_since = self._request_doubted and self._heard != self._request_doubted
+        if spoken_since or not _invented(request, self._last_caller_said, self._heard, agent):
+            self._request_doubted = ""
+            return None
+        self._request_doubted = self._heard
+        return f"Not sent: the caller has not said what they want. Say only: What should I ask {agent}?"
 
     _hang_up_doubted = False
 

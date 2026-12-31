@@ -54,8 +54,8 @@ assert.match(bridge, /TRELIS_API_KEY is required/)
 // answers at once; the answer comes back later as a note the voice speaks.
 assert.match(engine, /asyncio\.wait_for\(self\.hooks\.on_tool_call\(call_id, name, args\), 25\)/, 'tool results must beat Trelis\'s 30 s window')
 assert.match(bridge, /job = asyncio\.create_task\(run_agent\(agent, request\)\)[\s\S]{0,200}return \(f"Started: /, 'agent tools must return at once and run the agent in the background')
-assert.match(bridge, /call\.say\(note\(f"\{agent\.name\} has answered/, 'an agent\'s answer must be handed to the voice')
-assert.match(bridge, /call\.say\(note\(f"\{agent\.name\} could not finish/, 'a failed agent must be reported to the caller')
+assert.match(bridge, /call\.say\(note\(f"\{agent\.spoken\} has answered/, 'an agent\'s answer must be handed to the voice')
+assert.match(bridge, /call\.say\(note\(f"\{agent\.spoken\} could not finish/, 'a failed agent must be reported to the caller')
 // Notes never interrupt: text sent during a reply cuts it off (a barge-in).
 assert.match(engine, /while self\._responding or self\._caller_talking\(\) or self\.player\.buffered_ms\(\) >= 200:/)
 assert.match(read('instructions.md'), /\[System note, not the caller:/, 'the prompt must explain the bridge\'s notes')

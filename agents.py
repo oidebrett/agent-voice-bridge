@@ -35,6 +35,9 @@ MODES = [m.strip() for m in os.environ.get("VOICE_MODE", "agentgateway").split("
 MODE = ",".join(MODES)  # agentgateway | openclaw | hermes | oce, comma-separated
 AGENT_TIMEOUT_S = int(os.environ.get("VOICE_AGENT_TIMEOUT_S", "900"))
 NEMOCLAW_REGISTRY = os.environ.get("NEMOCLAW_REGISTRY", "/root/.nemoclaw/sandboxes.json")
+# Names to use on the phone, e.g. "HermesFront=Hermes,CodexFront2=Codex".
+SPOKEN_NAMES = {k.strip(): v.strip() for k, _, v in
+                (p.partition("=") for p in os.environ.get("VOICE_AGENT_NAMES", "").split(",")) if v.strip()}
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 # Home of the user the standalone agent runs as: root on VMs, boxuser on an Upstash Box
 # (no root there, so the agent and its CLI live under /home/boxuser).
@@ -59,6 +62,17 @@ class Agent:
     kind: str                 # openclaw | hermes
     sandbox: str | None       # AgentGateway sandbox; None elsewhere
     oce_agent: str | None = None  # OpenClaw Enterprise Agent ID (agt_...)
+
+    @property
+    def spoken(self) -> str:
+        """The name as a person would say it: VOICE_AGENT_NAMES, else CodexFront2 -> Codex Front 2."""
+        return SPOKEN_NAMES.get(self.name) or _spoken(self.name)
+
+
+def _spoken(name: str) -> str:
+    words = re.sub(r"[-_.]+", " ", name).replace("OpenClaw", "Openclaw")
+    words = re.sub(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Za-z])(?=\d)", " ", words)
+    return " ".join(words.replace("Openclaw", "OpenClaw").split()) or name
 
 
 def _tool_name(name: str) -> str:

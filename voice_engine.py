@@ -129,6 +129,10 @@ class VoiceCall:
         self.end_after_reply()
         return "Say a short goodbye now and nothing else."
 
+    def doubt_request(self, request: str, agent: str) -> str | None:
+        """What to tell the model instead of sending an agent this request; None = send it."""
+        return None
+
     def _said_goodbye(self) -> bool:
         recent = self._loop.time() - self._last_reply_at < 15
         return bool(GOODBYE.search(self._agent_text) or (recent and GOODBYE.search(self._last_reply)))

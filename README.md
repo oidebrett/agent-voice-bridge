@@ -41,8 +41,10 @@ Phone ⇄ Telnyx | Twilio ──webhook + media stream──▶ bridge.py (host,
   (`journalctl -u agent-voice`), with the call's Trelis `request_id` and cost.
 - **Greeting:** read per call from `/opt/agent-voice/greeting.txt` (written by the manidae
   dashboard over SSH; no restart), then `VOICE_GREETING`, then a generated one naming the agents.
-  Max 300 characters. Caller audio is held back until the greeting starts (at most 6 s), so the
-  caller's "Hello?" doesn't interrupt it.
+  Max 300 characters. By default it names the agents, or asks which one if there are more than four.
+  Names are split into words (`CodexFront2` -> "Codex Front 2"); set others with
+  `VOICE_AGENT_NAMES=HermesFront=Hermes,CodexFront2=Codex`. Caller audio is held back until the
+  greeting starts (at most 6 s), so the caller's "Hello?" doesn't interrupt it.
 - **Voice:** `TRELIS_VOICE` = aoife (default), conor, claire, hannah, oliver, maya, ethan or arjun.
 - **Limits of the Trelis preview** (2026-12-22): English only; limited capacity (a full service
   fails the call at start, `backend_unavailable`); a dropped Trelis connection ends the call.
@@ -72,6 +74,8 @@ Then set `VOICE_ENGINE=local` and, if the server is elsewhere, `VOICE_LOCAL_URL`
 - **Not left to the model:** the greeting, "I've asked <agent>." (only once the agent has started) and
   "Goodbye." are fixed words; `end_call` is doubted once unless the caller said something like goodbye;
   an empty reply is retried, then apologised for.
+- **Made-up requests are held back:** when the caller has only named an agent, a request with none of
+  their words in it isn't sent; the voice asks what they want. A check on words, not on meaning.
 - `instructions.local.md` is its prompt; `TRELIS_VOICE` and `VOICE_LANGUAGE` don't apply (set the voice on the server).
 
 `python tests/simulate_call.py` holds a whole call with the running server: real bridge, signed Twilio
