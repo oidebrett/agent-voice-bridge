@@ -8,7 +8,8 @@ User guide: [SETUP-GUIDE.md](SETUP-GUIDE.md). Plan and decisions:
 
 ```
 Phone ⇄ Telnyx | Twilio ──webhook + media stream──▶ bridge.py (host, /opt/agent-voice)
-                                                       ├─ outbound wss ─▶ Trelis voice agent (api.trelis.com)
+                                                       ├─ outbound wss ─▶ Trelis voice agent (api.trelis.com),
+                                                       │                  or your own voice server
                                                        └─ CLI ─▶ OpenClaw / Hermes (sandboxed or standalone)
 ```
 
@@ -41,11 +42,55 @@ Phone ⇄ Telnyx | Twilio ──webhook + media stream──▶ bridge.py (host,
   (`journalctl -u agent-voice`), with the call's Trelis `request_id` and cost.
 - **Greeting:** read per call from `/opt/agent-voice/greeting.txt` (written by the manidae
   dashboard over SSH; no restart), then `VOICE_GREETING`, then a generated one naming the agents.
-  Max 300 characters. Caller audio is held back until the greeting starts (at most 6 s), so the
-  caller's "Hello?" doesn't interrupt it.
+  Max 300 characters. By default it names the agents, or asks which one if there are more than four.
+  Names are split into words (`CodexFront2` -> "Codex Front 2"); set others with
+  `VOICE_AGENT_NAMES=HermesFront=Hermes,CodexFront2=Codex`. Caller audio is held back until the
+  greeting starts (at most 6 s), so the caller's "Hello?" doesn't interrupt it.
 - **Voice:** `TRELIS_VOICE` = aoife (default), conor, claire, hannah, oliver, maya, ethan or arjun.
 - **Limits of the Trelis preview** (2026-12-22): English only; limited capacity (a full service
   fails the call at start, `backend_unavailable`); a dropped Trelis connection ends the call.
+- **Known problem on Trelis** (2026-12-31, open): now and then the voice says "I've asked <agent>"
+  without calling the tool, so no answer comes (2 of 13 short simulated calls, on old and new code
+  alike). Asking again works. The local engine can't do this: the bridge says those words itself.
+- **One number, one box:** the installer points the number at the box it runs on, so the last install
+  wins. If calls just ring, check the webhook URL on the Telnyx app (or the Twilio number) first.
+
+## Local voice engine (experimental)
+
+`VOICE_ENGINE=local` swaps Trelis for your own voice server: any that speaks the OpenAI Realtime
+protocol the way [speech-to-speech](https://github.com/huggingface/speech-to-speech) does
+(`local_engine.py`). Telnyx / Twilio, agents, caps and greeting work as before. Trelis stays the default.
+
+On an Apple Silicon Mac, from a speech-to-speech checkout with its `.venv` installed:
+
+```bash
+.venv/bin/mlx_lm.server --model mlx-community/Qwen3.5-4B-4bit --port 8081 \
+  --chat-template-args '{"enable_thinking":false}'
+.venv/bin/speech-to-speech serve -f <this repo>/local-voice-mac.yaml
+```
+
+Then set `VOICE_ENGINE=local` and, if the server is elsewhere, `VOICE_LOCAL_URL`
+(default `ws://127.0.0.1:8765/v1/realtime`). `TRELIS_API_KEY` is not needed.
+
+- **Keep it private.** The voice server has no login: loopback, private network or tunnel only. From a
+  Mac to a remote bridge, `ssh -N -R 127.0.0.1:8765:127.0.0.1:8765 <user>@<bridge host>` makes the
+  default `VOICE_LOCAL_URL` work there. Calls fail while the Mac sleeps (`caffeinate -i`).
+- **Tried on** (2026-12-31): an M4 Mac with 24 GB behind such a tunnel, one real Telnyx call to an Open
+  Agents Enterprise Hermes agent. Greeting after about 3 s, "I've asked" after about 4 s (8-9 s for
+  the first request). It mishears agent names on a phone line, though it still picked the right one.
+- **One call at a time** per server pipeline (`num_pipelines`); `VOICE_MAX_CALLS` defaults to 1 here.
+- **Don't use speech-to-speech's built-in `mlx-lm` runner.** It re-reads the whole prompt for every
+  reply, and with Qwen3.5-4B its text-based tool calls are unreliable (2026-12-31: it called the
+  prompt's example `function_name`, and promised to ask an agent without calling it).
+- **Not left to the model:** the greeting, "I've asked <agent>." (only once the agent has started) and
+  "Goodbye." are fixed words; `end_call` is doubted once unless the caller said something like goodbye;
+  an empty reply is retried, then apologised for.
+- **Made-up requests are held back:** when the caller has only named an agent, a request with none of
+  their words in it isn't sent; the voice asks what they want. A check on words, not on meaning.
+- `instructions.local.md` is its prompt; `TRELIS_VOICE` and `VOICE_LANGUAGE` don't apply (set the voice on the server).
+
+`python tests/simulate_call.py` holds a whole call with the running server: real bridge, signed Twilio
+stream, macOS `say` as the caller, shell scripts as agents.
 
 ## Install / reconfigure
 
@@ -65,7 +110,7 @@ and `VOICE_PUBLIC_HOST` set to the host's own public URL for the bridge port (80
 listens on `0.0.0.0` (every request still needs a valid Telnyx/Twilio signature) and
 `$VOICE_DIR/start.sh` restarts it — run that on every container start. Logs: `$VOICE_DIR/bridge.log`.
 
-Tests: `node tests/voice-bridge-check.mjs`
+Tests: `node tests/voice-bridge-check.mjs` and `python tests/local_engine_test.py` (needs `requirements.txt`)
 
 Then `agent-voice-ring +353...` to test; logs: `journalctl -u agent-voice -f`.
 Turn off: `systemctl disable --now agent-voice agent-voice-route.timer && rm /etc/komodo/stacks/*/config/traefik/rules/agent-voice.yml`.
@@ -76,6 +121,7 @@ Turn off: `systemctl disable --now agent-voice agent-voice-route.timer && rm /et
 |---|---|
 | `bridge.py` | FastAPI app: Telnyx + Twilio webhooks/media, agent tools, prompt + greeting, caps |
 | `voice_engine.py` | One call through the Trelis voice agent: audio, barge-in, tool calls, notes, silence, hang-up |
+| `local_engine.py` | The same call on a self-hosted Realtime voice server (`VOICE_ENGINE=local`) |
 | `telephony.py` | Provider plumbing: signatures, stream handshakes, G.711 μ-law, paced playback |
 | `agents.py` | Agent discovery + CLI adapters |
 | `provision.py` | Points the number at this box via the provider API (Telnyx app/webhook/public key; Twilio VoiceUrl) |

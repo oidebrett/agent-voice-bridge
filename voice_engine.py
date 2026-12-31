@@ -14,6 +14,8 @@ answers the tool call at once ("started") and later calls `say()` with the outco
 `user.text` note only when the line is free, because text sent during a reply cuts that reply off.
 Silence check-ins and hang-up after a goodbye are also done here (Trelis has neither).
 
+`LocalVoiceCall` (local_engine.py) runs the same call on a self-hosted voice server instead.
+
 Verified against the live API on 2026-12-22 (greeting, 8 kHz speech -> transcript -> tool call,
 late answer injected as user.text and spoken within 1 s, barge-in on caller speech).
 """
@@ -25,8 +27,9 @@ import base64
 import json
 import logging
 import re
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable
+from typing import Any, AsyncIterator, Awaitable, Callable
 
 import numpy as np
 import soxr
@@ -62,6 +65,8 @@ class CallSettings:
     # Caller audio is dropped until the greeting starts (at most this long): an early "Hello?"
     # would only barge in on it (seen 2026-10-23; Trelis's Pipecat plugin does the same).
     hold_caller_s: float = 6.0
+    # Tool name -> what the caller hears once that agent has been started (local engine only).
+    tool_acks: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -76,6 +81,8 @@ class CallHooks:
 
 
 class VoiceCall:
+    engine = "trelis"
+
     def __init__(self, provider: str, line: PhoneLine, settings: CallSettings, hooks: CallHooks) -> None:
         self.provider, self.line, self.settings, self.hooks = provider, line, settings, hooks
         self.player = PacedPlayer(line)
@@ -115,13 +122,20 @@ class VoiceCall:
         goodbye, because any result, even "", sets off one more reply ("Call ended.", "The call
         has ended."); otherwise a prompt for a short goodbye, because with no result Trelis holds
         the reply open and the caller hears silence (2026-12-22 tests)."""
-        recent = self._loop.time() - self._last_reply_at < 15
-        if GOODBYE.search(self._agent_text) or (recent and GOODBYE.search(self._last_reply)):
+        if self._said_goodbye():
             self._goodbye_said = True
             self.end_after_reply()
             return None
         self.end_after_reply()
         return "Say a short goodbye now and nothing else."
+
+    def doubt_request(self, request: str, agent: str) -> str | None:
+        """What to tell the model instead of sending an agent this request; None = send it."""
+        return None
+
+    def _said_goodbye(self) -> bool:
+        recent = self._loop.time() - self._last_reply_at < 15
+        return bool(GOODBYE.search(self._agent_text) or (recent and GOODBYE.search(self._last_reply)))
 
     def end_after_reply(self) -> None:
         """Hang up once the voice has finished speaking (its goodbye). Safe to call twice."""
@@ -131,7 +145,8 @@ class VoiceCall:
 
     # --- the call --------------------------------------------------------------------------
 
-    async def run(self) -> None:
+    @asynccontextmanager
+    async def _open_session(self) -> AsyncIterator[Any]:
         s = self.settings
         client = AsyncTrelisClient(api_key=s.api_key, base_url=s.base_url)
         try:
@@ -140,18 +155,24 @@ class VoiceCall:
                 input_sample_rate=LINE_SR, system_prompt=s.system_prompt, voice_preset=s.voice,
                 greeting=s.greeting, tools=s.tools or None)
             async with session_cm as session:
+                yield session
+        finally:
+            await client.aclose()
+
+    async def run(self) -> None:
+        try:
+            async with self._open_session() as session:
                 self._session = session
                 self.request_id = session.request_id
                 out_sr = session.output_sample_rate or 24_000
                 self._resampler = soxr.ResampleStream(out_sr, LINE_SR, 1, dtype="int16", quality="HQ")
-                logger.info("[%s] trelis session request_id=%s output=%d Hz", self.provider,
+                logger.info("[%s] %s session request_id=%s output=%d Hz", self.provider, self.engine,
                             self.request_id, out_sr)
-                if not s.greeting:
+                if not self.settings.greeting:
                     self._greeting_started.set()
                 await self._run_session(session)
         finally:
             self._session = None
-            await client.aclose()
 
     async def _run_session(self, session) -> None:
         agent = asyncio.create_task(self._from_agent(session))
@@ -206,7 +227,7 @@ class VoiceCall:
         async for event in session:
             kind = event.get("type")
             if kind not in QUIET_EVENTS:
-                logger.info("[%s] trelis %s %s", self.provider, kind,
+                logger.info("[%s] %s %s %s", self.provider, self.engine, kind,
                             json.dumps({k: v for k, v in event.items() if k != "type"}, default=str)[:240])
             if kind == "agent.audio.delta":
                 self._start_reply()
@@ -230,7 +251,7 @@ class VoiceCall:
             elif kind == "agent.tool_call":
                 asyncio.create_task(self._tool_call(session, event))
             elif kind == "error":
-                logger.warning("[%s] trelis error %s", self.provider, str(event)[:300])
+                logger.warning("[%s] %s error %s", self.provider, self.engine, str(event)[:300])
             elif kind == "done":
                 self.cost_usd = event.get("cost_usd")
                 logger.info("[%s] trelis done: %s s connected, $%s", self.provider,
